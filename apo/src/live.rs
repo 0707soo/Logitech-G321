@@ -103,6 +103,10 @@ impl Observation {
     }
     fn build(&self, format: Format) -> Result<Processor> {
         let data = match self {
+            // The standalone effect has no implicit EQ. Reuse the existing
+            // no-band, zero-preamp passthrough if PID 3 has never been written.
+            #[cfg(feature = "direct-registration")]
+            Self::Stored(None) => Err(()),
             Self::Stored(value) => Ok(value.as_deref()),
             _ => Err(()),
         };
@@ -290,6 +294,41 @@ mod tests {
             inner.Anonymous.pwszVal = PWSTR(owned.as_mut_ptr());
             store.SetValue(&key, &*value).unwrap();
         }
+    }
+
+    #[test]
+    fn missing_profile_policy_is_specific_to_the_build() {
+        let format = Format {
+            rate: 48000,
+            channels: 2,
+            legacy_bypass: false,
+        };
+        let mut missing = Observation::Stored(None).build(format).unwrap();
+        let mut frame = [-0.0_f32, 0.25];
+        missing.process(&mut frame).unwrap();
+        if cfg!(feature = "direct-registration") {
+            assert_eq!(frame.map(f32::to_bits), [-0.0_f32, 0.25].map(f32::to_bits));
+            assert_eq!(missing.response_db(250.).unwrap(), 0.);
+        } else {
+            let legacy = Settings::default().plan(format.rate).unwrap();
+            assert_eq!(
+                missing.response_db(250.).unwrap(),
+                legacy.response_db(250., false).unwrap()
+            );
+        }
+        let json = r#"{"version":1,"bands":[],"preamp":{"Manual":-12},"bypass":false}"#;
+        let configured = Observation::Stored(Some(json.into()))
+            .build(format)
+            .unwrap();
+        assert_eq!(configured.response_db(250.).unwrap(), -12.);
+        assert_eq!(
+            Observation::Unreadable
+                .build(format)
+                .unwrap()
+                .response_db(250.)
+                .unwrap(),
+            0.
+        );
     }
 
     #[test]

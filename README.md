@@ -4,11 +4,11 @@ Logitech G321 LIGHTSPEED의 배터리를 확인하고 EQ를 조절하는 Windows
 
 ## 설치하기
 
-통합 설치본은 **Windows 10 22H2 x64**와 **Windows 11 24H2·25H2 x64**를 대상으로 합니다. 설치 프로그램이 Windows 버전에 맞는 파일을 선택합니다. Windows 11 26H2와 ARM64는 이번 대상에 포함되지 않습니다. 실제 설치에는 Microsoft 서명 검증을 통과한 구성 요소가 필요합니다.
+[GitHub Releases](https://github.com/0707soo/Logitech-G321/releases)의 `v0.1.0-preview.2`는 EQ를 편집하고 미리 보는 시험판입니다. 공개 ZIP을 모두 받아도 실제 재생음의 EQ는 바뀌지 않습니다.
 
-서명된 설치본이 준비되면 G321 수신기를 연결하고 ZIP을 모두 푼 뒤, `Setup-G321.cmd`에서 **설치**를 선택합니다. 시작 메뉴의 **G321 Control**에서 프로그램을 엽니다. 자세한 설치·제거 방법은 [APO 패키지 안내](package/DEPLOYMENT.md)를 참고하세요.
+새 **직접 등록 시험판**은 별도 가상 오디오 장치나 외부 드라이버 대신 G321 LIGHTSPEED의 Windows 재생 장치에 G321 Control의 오디오 효과(APO)를 등록합니다. Windows 10 22H2와 Windows 11 24H2·25H2 x64를 대상으로 하지만, 헤드셋을 연결한 실제 재생 시험은 남아 있습니다. [직접 등록과 시험 방법](package/DIRECT-DEPLOYMENT.md)
 
-현재 [GitHub Releases](https://github.com/0707soo/Logitech-G321/releases)의 휴대용 시험판은 이전 버전입니다. 설치 파일과 APO가 없으므로, 그 ZIP만으로 실제 재생음의 EQ를 바꿀 수 없습니다.
+기존 Microsoft 서명 드라이버 경로는 [WDK 패키지 안내](package/DEPLOYMENT.md)에 따로 설명합니다. 두 설치 방식을 같은 G321 출력에 함께 사용하지 마세요.
 
 ## 배터리 확인
 
@@ -37,7 +37,7 @@ Logitech G321 LIGHTSPEED의 배터리를 확인하고 EQ를 조절하는 Windows
 - [개발 기록과 검증 범위](MILESTONES.md)
 - [APO 빌드·서명·설치·제거 안내](package/DEPLOYMENT.md)
 
-소스 빌드에는 Rust MSVC 도구 체인, Visual C++ Build Tools와 Windows SDK가 필요합니다. APO 배포 파일을 만들 때는 Windows WDK도 필요합니다.
+소스 빌드에는 Rust MSVC 도구 체인, Visual C++ Build Tools와 Windows SDK가 필요합니다. Microsoft 서명 드라이버 패키지를 따로 만들 때는 Windows WDK도 필요합니다. 직접 등록 시험판의 조립에는 WDK가 필요하지 않습니다.
 
 ```powershell
 cargo fetch --locked
@@ -52,11 +52,21 @@ cargo test --workspace --release --locked --offline
 
 GUI 시험은 별도 설정 폴더를 사용합니다. 모의 설치·복구 시험은 시스템 드라이버와 레지스트리를 변경하지 않습니다.
 
+직접 등록 시험판은 일반 빌드와 다른 출력 폴더에 만듭니다. `$notices`에는 해당 빌드에 사용한 라이브러리의 라이선스와 고지문 파일 경로를 지정하세요.
+
+```powershell
+cargo build --workspace --release --locked --target x86_64-pc-windows-msvc --target-dir target/direct --features g321-apo/direct-registration
+python tools/Build-G321Direct.py --binaries target/direct/x86_64-pc-windows-msvc/release --notices $notices --output G321-Control-direct-test-win-x64.zip --source "$(git rev-parse HEAD)"
+```
+
+작업 트리의 변경을 포함한 시험 빌드에는 커밋 해시 뒤에 `-local`을 붙입니다. 이 명령은 ZIP만 만들며 설치하거나 배포하지 않습니다.
+
 ## 참고 자료
 
 | 자료 | 참고한 내용 |
 | --- | --- |
 | [gleyssonsc/g321-studio](https://github.com/gleyssonsc/g321-studio/tree/98ef2502a1f2497be98482b172b3844690488a34) | G321 배터리 요청·응답 형식과 Windows APO 구성 |
+| [G321 Studio의 APO 안내](https://github.com/gleyssonsc/g321-studio/blob/main/apo/README.md) | 기존 G321 출력에 사용자 모드 오디오 효과를 등록한 사례. Windows 11의 일반 재생 결과는 해당 프로젝트의 확인이며 G321 Control의 검증 결과가 아니다. |
 | [ferloom/Wireless-Device-Battery-Monitor](https://github.com/ferloom/Wireless-Device-Battery-Monitor/blob/9bca3e2654595ed29108fcdffdee7c106a458d87/src/drivers/logitech_g321.rs) | 배터리 조회에 사용하는 G321 HID 인터페이스 확인 |
 | [MilcioSSQ/eq](https://github.com/MilcioSSQ/eq/tree/5e294b506ea13be1489310fcd67f397739d38eb0) | Bass Boost, Talking, Gaming의 프리셋 값. [출처와 라이선스](preset/SOURCES.md)에 변환 기준을 기록했다. |
 | [Spotify EQ 안내](https://support.spotify.com/kr-en/article/equalizer/) | 필터 종류보다 주파수별 조절을 먼저 보여 주는 화면 구성 |

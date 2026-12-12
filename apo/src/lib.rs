@@ -574,6 +574,13 @@ pub unsafe extern "system" fn DllGetClassObject(
     }
 }
 
+/// PE export marker for offline package validation. Not a signature or trust check.
+#[cfg(feature = "direct-registration")]
+#[unsafe(no_mangle)]
+pub extern "C" fn G321DirectRegistrationBuild() -> u32 {
+    1
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn DllCanUnloadNow() -> HRESULT {
     if OBJECTS.load(Ordering::Acquire) == 0

@@ -267,13 +267,13 @@ impl Editor {
             _ if self.writing.as_ref().is_some_and(|w| !w.cancelled()) => "적용 요청 중",
             None => "확인 중",
             Some(Err(_)) => "확인 불가",
-            Some(Ok(ep)) => match &ep.saved {
+            Some(Ok(ep)) => ep.blocked().unwrap_or_else(|| match &ep.saved {
                 Err(_) => "저장값 읽기 실패",
                 Ok(None) => "저장값 없음",
                 Ok(Some(_)) if self.invalid => "비교 대기",
                 Ok(Some(s)) if same(s, &self.working) => "저장값과 일치",
                 Ok(Some(_)) => "저장값과 다름",
-            },
+            }),
         };
         text(
             h,
@@ -687,8 +687,10 @@ impl Editor {
             );
         }
         let endpoint = v.endpoint.and_then(|ep| {
-            if self.target.as_ref().is_some_and(|t| !t.matches(ep.id())) {
-                return Err("출력 모드를 연 장치와 다릅니다. 새 장치를 확인하세요.".into());
+            if self.target.as_ref().is_some_and(|t| !t.matches(&ep)) {
+                return Err(
+                    "출력 모드를 연 장치 또는 효과 등록이 바뀌었습니다. 새로 확인하세요.".into(),
+                );
             }
             Ok(ep)
         });
@@ -727,7 +729,7 @@ impl Editor {
         text(h, 225, label);
         let available = self.endpoint.as_ref().is_some_and(|r| {
             r.as_ref().is_ok_and(|ep| match &self.target {
-                Some(t) => t.matches(ep.id()) && ep.writable(),
+                Some(t) => t.matches(ep) && ep.writable(),
                 None => ep.registered(),
             })
         });
@@ -783,7 +785,7 @@ impl Editor {
         if DEVICE_CHANGED.get() {
             return Err("장치 연결이 변경되었습니다.".into());
         }
-        self.launching = Some(output_session::Launch::request(ep.id(), &self.working)?);
+        self.launching = Some(output_session::Launch::request(ep, &self.working)?);
         self.output_button(h);
         text(
             h,
@@ -798,7 +800,7 @@ impl Editor {
         let (Some(target), Some(Ok(ep))) = (&self.target, &self.endpoint) else {
             return Err("출력을 확인한 후 적용 버튼을 누르세요.".into());
         };
-        if !target.matches(ep.id())
+        if !target.matches(ep)
             || !ep.writable()
             || DEVICE_CHANGED.get()
             || output_session::testing()

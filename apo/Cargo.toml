@@ -7,6 +7,10 @@ publish = false
 [lib]
 crate-type = ["cdylib","rlib"]
 
+[features]
+# The standalone EFX must leave audio untouched until a profile is applied.
+direct-registration = []
+
 [dependencies]
 g321-peq = { path = "../peq" }
 windows-core = "0.62"

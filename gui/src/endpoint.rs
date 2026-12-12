@@ -26,14 +26,26 @@ const USB_PARENT: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc),
     pid: 2,
 };
+const ENDPOINT_INSTANCE: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9c119480_ddc2_4954_a150_5bd240d454ad),
+    pid: 2,
+};
 const SETTINGS: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(ENDPOINT_KEY),
     pid: SETTINGS_PID,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Effect {
+    Direct,
+    Legacy,
+    Component,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Access {
     Unregistered,
+    Disabled,
     ReadOnly,
     Unavailable,
     Writable,
@@ -42,6 +54,8 @@ enum Access {
 #[derive(Clone, Debug)]
 pub struct Endpoint {
     id: String,
+    parent: String,
+    effect: Option<Effect>,
     access: Access,
     // Keep even malformed JSON verbatim. Confirmation must only apply to the
     // exact value that was inspected, never to a later unrelated read error.
@@ -56,19 +70,41 @@ impl Endpoint {
         &self.id
     }
 
+    pub fn effect(&self) -> Option<Effect> {
+        self.effect
+    }
+
+    pub fn same_output(&self, other: &Self) -> bool {
+        self.id.eq_ignore_ascii_case(&other.id)
+            && self.parent.eq_ignore_ascii_case(&other.parent)
+            && self.effect == other.effect
+    }
+
     pub fn registered(&self) -> bool {
-        matches!(self.access, Access::ReadOnly | Access::Writable)
+        self.effect.is_some() && matches!(self.access, Access::ReadOnly | Access::Writable)
     }
 
     pub fn writable(&self) -> bool {
-        self.access == Access::Writable
+        self.effect.is_some() && self.access == Access::Writable
+    }
+
+    pub fn blocked(&self) -> Option<&'static str> {
+        match self.access {
+            Access::Disabled => Some("오디오 향상 기능 꺼짐"),
+            Access::Unregistered => Some("효과 미등록"),
+            Access::Unavailable => Some("확인 불가"),
+            Access::ReadOnly | Access::Writable => None,
+        }
     }
 
     pub fn status(&self) -> &'static str {
         match self.access {
+            Access::Disabled => {
+                "Windows에서 G321 오디오 향상 기능이 꺼져 있습니다. 출력 설정은 변경하지 않습니다."
+            }
             Access::Unregistered => "G321 재생 장치 · APO 미등록 · 이 PC에서만 편집할 수 있습니다.",
             Access::ReadOnly => {
-                "G321 APO 등록됨 · 읽기 전용 · 출력 모드에서 프리셋을 적용할 수 있습니다."
+                "G321 APO 등록됨 · 읽기 전용입니다. 이 창에서 출력 설정을 변경할 수 없습니다."
             }
             Access::Unavailable => "G321 APO 등록됨 · 출력 설정 또는 쓰기 권한 확인 불가",
             Access::Writable => {
@@ -154,11 +190,11 @@ fn g321_parent(parent: &str) -> bool {
         .is_some_and(|s| !s.is_empty() && !s.contains('\\'))
 }
 
-fn matches_output(store: &IPropertyStore) -> std::result::Result<bool, String> {
-    Ok(string(store, &USB_PARENT)
+fn matches_instance(store: &IPropertyStore, id: &str) -> std::result::Result<bool, String> {
+    // Match the identity the audio component itself requires, not a display name.
+    Ok(string(store, &ENDPOINT_INSTANCE)
         .map_err(|e| e.to_string())?
-        .as_deref()
-        .is_some_and(g321_parent))
+        .is_some_and(|instance| instance.eq_ignore_ascii_case(&format!(r"SWD\MMDEVAPI\{id}"))))
 }
 
 fn render_guid(id: &str) -> std::result::Result<&str, String> {
@@ -176,36 +212,118 @@ pub fn valid_render(id: &str) -> bool {
     render_guid(id).is_ok()
 }
 
-fn own_effect(clsid: &str) -> bool {
-    clsid.eq_ignore_ascii_case("{D22C0B6A-CBAA-4E95-AB97-1132A464B491}")
-        || clsid.eq_ignore_ascii_case("{397317F1-6AF3-4D20-86E7-D52903C60B1A}")
-}
+const LEGACY_CLSID: &str = "{D22C0B6A-CBAA-4E95-AB97-1132A464B491}";
+const COMPONENT_CLSID: &str = "{397317F1-6AF3-4D20-86E7-D52903C60B1A}";
 
-fn registry_binding(guid: &str) -> std::result::Result<bool, String> {
-    let path = super::wide(&format!(
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\{guid}\FxProperties"
-    ));
-    let name = super::wide("{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7");
-    let mut buf = [0u16; 64];
-    let mut size = (buf.len() * 2) as u32;
+type Checked<T> = std::result::Result<T, String>;
+
+// Bounded reads only; neither expand variables from an elevated user's
+// environment nor accept truncated strings with data after an embedded NUL.
+fn registry_string(path: &str, name: &str, allow_expand: bool) -> Checked<Option<String>> {
+    let path = super::wide(path);
+    let name = super::wide(name);
+    let flags = if allow_expand {
+        RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND
+    } else {
+        RRF_RT_REG_SZ
+    };
+    let mut buf = [0u16; 1024];
+    let mut size = std::mem::size_of_val(&buf) as u32;
     let rc = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
             path.as_ptr(),
             name.as_ptr(),
-            RRF_RT_REG_SZ,
+            flags,
             std::ptr::null_mut(),
             buf.as_mut_ptr().cast(),
             &mut size,
         )
     };
     match rc {
-        0 => Ok(own_effect(&String::from_utf16_lossy(
-            &buf[..buf.iter().position(|v| *v == 0).unwrap_or(buf.len())],
-        ))),
-        2 | 3 => Ok(false),
+        0 => {
+            let value = buf
+                .get(..size as usize / 2)
+                .and_then(|s| s.strip_suffix(&[0]))
+                .filter(|s| size.is_multiple_of(2) && !s.contains(&0))
+                .ok_or("G321 효과 등록 문자열이 올바르지 않습니다.")?;
+            Ok(Some(String::from_utf16(value).map_err(|e| e.to_string())?))
+        }
+        2 | 3 => Ok(None),
         _ => Err(format!("효과 등록값 조회 오류 {rc}")),
     }
+}
+
+fn disabled(path: &str) -> Checked<bool> {
+    let path = super::wide(path);
+    let name = super::wide("{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},5");
+    let mut flag = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            path.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut flag).cast(),
+            &mut size,
+        )
+    };
+    match rc {
+        2 | 3 => Ok(false),
+        0 if size == 4 && flag == ENDPOINT_SYSFX_ENABLED => Ok(false),
+        0 if size == 4 && flag == ENDPOINT_SYSFX_DISABLED => Ok(true),
+        _ => Err("Windows 오디오 향상 기능 상태를 확인할 수 없습니다.".into()),
+    }
+}
+
+fn legacy_binding(
+    guid: &str,
+    marker: Option<&str>,
+    server: &str,
+    direct: impl FnOnce(&str) -> bool,
+    packaged: impl FnOnce(&str) -> bool,
+) -> Checked<Effect> {
+    // The direct and legacy component share a CLSID. A missing or stale
+    // marker must never silently turn a partial direct install into a package.
+    match marker {
+        Some(m) if m.eq_ignore_ascii_case(guid) && direct(server) => Ok(Effect::Direct),
+        None if packaged(server) => Ok(Effect::Legacy),
+        _ => Err("G321 효과 등록이 설치 경로 또는 재생 장치와 일치하지 않습니다.".into()),
+    }
+}
+
+fn select_effect(
+    clsid: Option<&str>,
+    legacy: impl FnOnce() -> Checked<Effect>,
+) -> Checked<Option<Effect>> {
+    match clsid {
+        Some(c) if c.eq_ignore_ascii_case(COMPONENT_CLSID) => Ok(Some(Effect::Component)),
+        Some(c) if c.eq_ignore_ascii_case(LEGACY_CLSID) => legacy().map(Some),
+        _ => Ok(None),
+    }
+}
+
+fn registry_binding(guid: &str) -> Checked<(Option<Effect>, bool)> {
+    let path = format!(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\{guid}\FxProperties"
+    );
+    let clsid = registry_string(&path, "{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7", false)?;
+    let effect = select_effect(clsid.as_deref(), || {
+        let key = format!(r"SOFTWARE\Classes\CLSID\{LEGACY_CLSID}");
+        let marker = registry_string(&key, "G321DirectEndpoint", false)?;
+        let server = registry_string(&format!(r"{key}\InprocServer32"), "", marker.is_none())?
+            .ok_or("G321 효과 모듈이 등록되지 않았습니다.")?;
+        legacy_binding(
+            guid,
+            marker.as_deref(),
+            &server,
+            output_session::direct_server,
+            output_session::packaged_server,
+        )
+    })?;
+    Ok((effect, effect.is_some() && disabled(&path)?))
 }
 
 // Keep the same IMMDevice from the unique active-render scan through writes.
@@ -221,9 +339,12 @@ fn active_output() -> std::result::Result<(IMMDevice, Endpoint), String> {
         for i in 0..devices.GetCount().map_err(|e| e.to_string())? {
             let d = devices.Item(i).map_err(|e| e.to_string())?;
             let store = d.OpenPropertyStore(STGM_READ).map_err(|e| e.to_string())?;
-            if !matches_output(&store)? {
+            let Some(parent) = string(&store, &USB_PARENT)
+                .map_err(|e| e.to_string())?
+                .filter(|p| g321_parent(p))
+            else {
                 continue;
-            }
+            };
             if found.is_some() {
                 return Err("G321 재생 장치가 여러 개입니다.".into());
             }
@@ -231,11 +352,17 @@ fn active_output() -> std::result::Result<(IMMDevice, Endpoint), String> {
             let id = raw.to_string();
             CoTaskMemFree(Some(raw.0.cast()));
             let id = id.map_err(|e| e.to_string())?;
-            let bound = registry_binding(render_guid(&id)?)?;
+            let guid = render_guid(&id)?;
+            if !matches_instance(&store, &id)? {
+                return Err("G321 재생 장치의 인스턴스 ID가 일치하지 않습니다.".into());
+            }
+            let (effect, disabled) = registry_binding(guid)?;
             let raw = string(&store, &SETTINGS);
             drop(store);
-            let access = if !bound {
+            let access = if effect.is_none() {
                 Access::Unregistered
+            } else if disabled {
+                Access::Disabled
             } else if raw.is_err() {
                 // A failed read cannot be compared later, even after confirmation.
                 Access::Unavailable
@@ -253,6 +380,8 @@ fn active_output() -> std::result::Result<(IMMDevice, Endpoint), String> {
                 d,
                 Endpoint {
                     id,
+                    parent,
+                    effect,
                     access,
                     snapshot,
                     saved,
@@ -272,7 +401,7 @@ fn check_target(
     target: &Endpoint,
     confirmed: bool,
 ) -> std::result::Result<(), String> {
-    if target.id != expected.id {
+    if !target.same_output(expected) {
         return Err("재생 장치가 변경되었습니다. 상태를 새로 고친 후 다시 시도하세요.".into());
     }
     if !target.writable() {
@@ -290,7 +419,7 @@ fn publish_to(
 ) -> std::result::Result<Endpoint, String> {
     let check_session = || {
         if output_session::testing()
-            || !target_session.matches(&expected.id)
+            || !target_session.matches(expected)
             || cancelled.load(Ordering::Acquire)
         {
             return Err("출력 모드의 대상 장치 또는 상태가 바뀌었습니다.");
@@ -301,16 +430,19 @@ fn publish_to(
     settings.validate()?;
     let text = serde_json::to_string(settings).map_err(|e| e.to_string())?;
     // Reject anything the APO would not be able to reload.
-    let decoded = Settings::decode(&text)?;
-    let (device, mut target) = active_output()?;
+    Settings::decode(&text)?;
+    let (device, target) = active_output()?;
     check_target(expected, &target, confirmed)?;
     unsafe {
         let store = device
             .OpenPropertyStore(STGM_READWRITE)
             .map_err(|e| format!("출력 설정을 쓰기용으로 열 수 없습니다. ({e})"))?;
-        if !matches_output(&store)?
+        if !string(&store, &USB_PARENT)
+            .map_err(|e| e.to_string())?
+            .is_some_and(|p| p.eq_ignore_ascii_case(&expected.parent))
+            || !matches_instance(&store, &expected.id)?
             || device.GetState().map_err(|e| e.to_string())? != DEVICE_STATE_ACTIVE
-            || !registry_binding(render_guid(&target.id)?)?
+            || registry_binding(render_guid(&target.id)?)? != (expected.effect, false)
         {
             return Err(
                 "G321 출력 상태가 변경되었습니다. 상태를 새로 고친 후 다시 시도하세요.".into(),
@@ -328,17 +460,25 @@ fn publish_to(
             .Commit()
             .map_err(|e| format!("출력 설정을 확인할 수 없습니다. ({e})"))?;
         drop(store);
-        let read = device
-            .OpenPropertyStore(STGM_READ)
-            .and_then(|s| string(&s, &SETTINGS))
-            .map_err(|e| format!("저장한 출력 설정을 확인할 수 없습니다. ({e})"))?;
-        if read.as_deref() != Some(&text) {
-            return Err("저장 후 다시 읽은 출력 설정이 일치하지 않습니다.".into());
-        }
-        target.snapshot = read;
-        target.saved = Ok(Some(decoded));
-        Ok(target)
     }
+    check_session()?;
+    // A matching JSON string alone is not enough after a device or install change.
+    // Re-enumerate once, but never retry a write or redirect it to another output.
+    let read =
+        inspect().map_err(|e| format!("저장 후 G321 출력을 다시 확인하지 못했습니다. ({e})"))?;
+    verify_readback(expected, &read, &text)?;
+    check_session()?;
+    Ok(read)
+}
+
+fn verify_readback(expected: &Endpoint, read: &Endpoint, text: &str) -> Checked<()> {
+    if !expected.same_output(read) || !read.writable() {
+        return Err("저장 후 장치 또는 효과 상태가 바뀌어 결과를 확인할 수 없습니다.".into());
+    }
+    if read.snapshot.as_deref() != Some(text) || !matches!(&read.saved, Ok(Some(_))) {
+        return Err("저장 후 다시 읽은 출력 설정이 일치하지 않습니다.".into());
+    }
+    Ok(())
 }
 
 /// Single in-flight write with one optional newer user selection. No retry on
@@ -441,10 +581,81 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_only_the_two_supported_effects() {
-        assert!(own_effect("{d22c0b6a-cbaa-4e95-ab97-1132a464b491}"));
-        assert!(own_effect("{397317F1-6AF3-4D20-86E7-D52903C60B1A}"));
-        assert!(!own_effect("{397317F1-6AF3-4D20-86E7-D52903C60B1B}"));
+    fn recognizes_only_the_two_supported_classes() {
+        let legacy = Some("{d22c0b6a-cbaa-4e95-ab97-1132a464b491}");
+        assert_eq!(
+            select_effect(legacy, || Ok(Effect::Direct)).unwrap(),
+            Some(Effect::Direct)
+        );
+        assert!(select_effect(legacy, || Err("missing".into())).is_err());
+        assert_eq!(
+            select_effect(Some(COMPONENT_CLSID), || unreachable!()).unwrap(),
+            Some(Effect::Component)
+        );
+        for other in [
+            None,
+            Some("{397317F1-6AF3-4D20-86E7-D52903C60B1B}"),
+            Some(""),
+        ] {
+            assert_eq!(select_effect(other, || unreachable!()).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn direct_endpoint_and_module_must_match_together() {
+        let id = "{de651fe1-cbaa-4e95-ab97-1132a464b491}";
+        let resolve = |m: Option<&str>, path: &str| {
+            legacy_binding(id, m, path, |p| p == "direct", |p| p == "packaged")
+        };
+        assert_eq!(
+            resolve(Some(&id.to_ascii_uppercase()), "direct").unwrap(),
+            Effect::Direct
+        );
+        assert_eq!(resolve(None, "packaged").unwrap(), Effect::Legacy);
+        assert!(resolve(None, "direct").is_err());
+        assert!(resolve(Some(id), "packaged").is_err());
+        assert!(resolve(Some(LEGACY_CLSID), "direct").is_err());
+        assert!(resolve(Some(id), "other").is_err());
+        assert!(resolve(None, "other").is_err());
+    }
+
+    #[test]
+    fn registration_cannot_change_during_a_write_or_readback() {
+        let old = snapshot(None);
+        let json = serde_json::to_string(&Settings::default()).unwrap();
+        let saved = snapshot(Some(&json));
+        assert!(verify_readback(&old, &saved, &json).is_ok());
+        assert!(verify_readback(&old, &saved, "other").is_err());
+        for effect in [None, Some(Effect::Legacy), Some(Effect::Component)] {
+            let changed = Endpoint {
+                effect,
+                ..old.clone()
+            };
+            assert!(check_target(&old, &changed, true).is_err());
+            assert!(
+                verify_readback(
+                    &old,
+                    &Endpoint {
+                        effect,
+                        ..saved.clone()
+                    },
+                    &json
+                )
+                .is_err()
+            );
+        }
+        let changed = Endpoint {
+            parent: "receiver-b".into(),
+            ..old.clone()
+        };
+        assert!(check_target(&old, &changed, true).is_err());
+        assert!(verify_readback(&changed, &saved, &json).is_err());
+        let off = Endpoint {
+            access: Access::Disabled,
+            ..saved.clone()
+        };
+        assert!(!off.registered());
+        assert!(verify_readback(&old, &off, &json).is_err());
     }
 
     #[test]
@@ -483,6 +694,8 @@ mod tests {
     fn snapshot(text: Option<&str>) -> Endpoint {
         Endpoint {
             id: "device-a".into(),
+            parent: "receiver-a".into(),
+            effect: Some(Effect::Direct),
             access: Access::Writable,
             snapshot: text.map(str::to_string),
             saved: decode_saved(text),
@@ -496,7 +709,12 @@ mod tests {
         assert!(check_target(&expected, &target, false).is_ok());
         target.id = "device-b".into();
         assert!(check_target(&expected, &target, true).is_err());
-        for access in [Access::Unregistered, Access::ReadOnly, Access::Unavailable] {
+        for access in [
+            Access::Unregistered,
+            Access::ReadOnly,
+            Access::Unavailable,
+            Access::Disabled,
+        ] {
             let target = Endpoint {
                 access,
                 ..expected.clone()
