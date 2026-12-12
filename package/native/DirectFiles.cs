@@ -13,7 +13,9 @@ internal static partial class Setup
     private static bool Install(Dictionary<string, byte[]> files, bool ask)
     {
         var op = OpenInstallation(files, ask);
-        return op.InstallOrUpdate();
+        bool updated = op.InstallOrUpdate();
+        op.RefreshShortcuts(true);
+        return updated;
     }
 
     private static DirectFiles OpenInstallation(Dictionary<string, byte[]> files, bool ask)
@@ -29,7 +31,9 @@ internal static partial class Setup
 
     private static void Remove(Dictionary<string, byte[]> files, bool ask)
     {
-        OpenInstallation(files, ask).Restore();
+        var op = OpenInstallation(files, ask);
+        op.Restore();
+        op.RefreshShortcuts(false);
     }
 
     private static void RemovePreview6(Dictionary<string, byte[]> files, bool ask)
@@ -42,7 +46,7 @@ internal static partial class Setup
         DirectFiles.Fixtures();
     }
 
-    private sealed class DirectFiles
+    private sealed partial class DirectFiles
     {
         private const string DllName = "g321_apo.dll";
         private const string Receipt = "installation.txt";
@@ -942,6 +946,7 @@ internal static partial class Setup
             changed[changed.Length - 1] ^= 1;
             Reject(delegate { Record.Parse(changed, inventory); });
             if (Administrator()) TestSwitchOnDisk(sample, device);
+            Shortcut.Fixtures();
             var normal = new RawSecurityDescriptor(Descriptor(true, false, true));
             var adminOnly = new RawSecurityDescriptor(Descriptor(false, true, false));
             var listed = new RawSecurityDescriptor(Descriptor(true, true, false) + ListOnly);

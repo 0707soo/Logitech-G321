@@ -63,7 +63,10 @@ try{
     $stageExe=Join-Path $stage 'G321-Control-Setup.exe'
     $sources=@('Program.cs','DirectRegistry.cs','DirectFiles.cs','AudioService.cs') | ForEach-Object {Join-Path $source $_}
     $define=@()
-    if(!$Preview4Recovery){$sources+=Join-Path $source 'InstalledProcess.cs'}
+    if(!$Preview4Recovery){
+        $sources+=Join-Path $source 'InstalledProcess.cs'
+        $sources+=Join-Path $source 'AppShortcuts.cs'
+    }
     if($Preview4Recovery){
         $repoRoot=Split-Path $PSScriptRoot -Parent
         $tag=git -C $repoRoot rev-parse --verify refs/tags/v0.1.0-preview.4
