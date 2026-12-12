@@ -33,6 +33,7 @@ public static class G321Dialog {
     [DllImport("user32")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32")] public static extern bool PostMessage(IntPtr h,int m,IntPtr w,IntPtr l);
+    [DllImport("user32",CharSet=CharSet.Unicode)] public static extern int RegisterWindowMessage(string text);
     [DllImport("user32")] public static extern bool PrintWindow(IntPtr h,IntPtr dc,uint flags);
     [StructLayout(LayoutKind.Sequential)] public struct Rect {public int left,top,right,bottom;}
     [DllImport("user32")] public static extern bool GetWindowRect(IntPtr h,out Rect r);
@@ -169,9 +170,21 @@ function Test-Minimize {
     [void][G321Dialog]::SendMessage($h,0x112,[intptr]0xf020,[intptr]0)
     Wait-For { ![G321Dialog]::IsWindowVisible($h) -or [G321Dialog]::IsIconic($h) } 'minimize'
     if(![G321Dialog]::IsWindowVisible($h)){
-        # Same callback as a tray icon left click. This does not test Explorer drawing.
-        [void][G321Dialog]::PostMessage($h,0x8020,[intptr]1,[intptr]0x0202)
-        $result='PASS: tray hide and restore callback'
+        # Send a simulated taskbar recreation to this dialog only. Do not
+        # restart Explorer or broadcast anything to other applications.
+        $created=[G321Dialog]::RegisterWindowMessage('TaskbarCreated')
+        Assert ($created -ge 0xc000) 'TaskbarCreated message not registered'
+        [void][G321Dialog]::SendMessage($h,$created,[intptr]0,[intptr]0)
+        Assert (![G321Dialog]::IsWindowVisible($h)) 'Tray icon not recovered after TaskbarCreated'
+        # v4 carries packed screen coordinates in wParam, and the icon ID
+        # (1) plus NIN_SELECT (WM_USER) in lParam. Not a visual shell test.
+        $select=[intptr]((1 -shl 16) -bor 0x0400)
+        Assert ([G321Dialog]::PostMessage($h,0x8020,[intptr]0x03450234,$select)) 'v4 callback failed'
+        Wait-For { [G321Dialog]::IsWindowVisible($h) -and ![G321Dialog]::IsIconic($h) } 'v4 tray restore'
+        [void][G321Dialog]::SendMessage($h,0x112,[intptr]0xf020,[intptr]0)
+        Wait-For { ![G321Dialog]::IsWindowVisible($h) } 'second tray minimize'
+        Assert ([G321Dialog]::PostMessage($h,0x8020,[intptr]1,[intptr]0x0202)) 'legacy callback failed'
+        $result='PASS: simulated TaskbarCreated, v4 and legacy tray callbacks'
     }else{
         [void][G321Dialog]::SendMessage($h,0x112,[intptr]0xf120,[intptr]0)
         $result='SKIP: tray icon unavailable; restored ordinary minimized window'
@@ -242,6 +255,12 @@ try{
     Assert ((Db-Stamp) -eq 'absent') 'Loading a preset wrote the PC database'
     $curve=Read-Graph 'curve'
     Edit 215 '9'
+    # Change Peak -> LowPass -> Peak without waiting for the preview timer.
+    foreach($kind in @(3,0)){
+        [void][G321Dialog]::SendMessage((Control 213),0x14e,[intptr]$kind,[intptr]0)
+        [void][G321Dialog]::SendMessage($h,273,[intptr]((1 -shl 16) -bor 213),(Control 213))
+    }
+    Assert ((Label 215) -eq '9') 'Filter type switch lost the pending gain'
     Wait-For { (Label 231) -like '*수정됨*' } 'dirty marker'
     Start-Sleep -Milliseconds 350
     $edited=Read-Graph 'live'
@@ -333,7 +352,3 @@ try{
     # On assertion failure, clean up only our isolated test process without masking the error.
     if($app -and !$app.HasExited){$app.Kill();$app.WaitForExit()}
 }
-
-
-
-

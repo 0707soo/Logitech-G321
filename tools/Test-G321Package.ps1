@@ -1,42 +1,121 @@
-﻿param([Parameter(Mandatory)][string]$Package,[switch]$PresetsOnly)
+﻿[CmdletBinding(DefaultParameterSetName='Package')]
+param(
+    [Parameter(Mandatory,ParameterSetName='Package')][string]$Package,
+    [Parameter(ParameterSetName='Package')][switch]$PresetsOnly,
+    [Parameter(ParameterSetName='Package')][switch]$ManifestOnly,
+    [Parameter(Mandatory,ParameterSetName='Mocks')][switch]$MockOnly
+)
 $ErrorActionPreference='Stop'
-$Package=(Resolve-Path -LiteralPath $Package).Path
-# Verify the exact preset files and recorded hashes in an extracted ZIP.
-$manifest=@{}
-foreach($line in Get-Content -Encoding UTF8 -LiteralPath (Join-Path $Package 'SHA256SUMS.txt')){
-    if($line -match '^([0-9a-f]{64})  (.+)$'){
-        $manifest[$Matches[2].Replace('\','/')]=$Matches[1]
+$project=Split-Path $PSScriptRoot
+. (Join-Path $project 'package/PackageFiles.ps1')
+if(!$MockOnly){
+    if($PresetsOnly -and $ManifestOnly){throw 'Select one verification mode.'}
+    $Package=(Resolve-Path -LiteralPath $Package).Path
+    Assert-PackageFiles $Package -PresetsOnly:$PresetsOnly
+    foreach($relative in $PresetFiles){
+        $path=Join-Path $Package $relative
+        $data=Get-Content -Raw -Encoding UTF8 -LiteralPath $path | ConvertFrom-Json
+        if($data.version -ne 1 -or $null -eq $data.bands -or $null -eq $data.preamp -or $null -eq $data.bypass){
+            throw "Invalid bundled preset: $relative"
+        }
+    }
+    if($PresetsOnly){'PASS: bundled preset JSON, attribution and SHA-256.';return}
+    if($ManifestOnly){'PASS: complete inventory and file hashes (not publisher authentication).';return}
+}
+# Only load trusted source code. Never run Install or execute anything from the package.
+. (Join-Path $project 'package/Manage-G321.ps1')
+function Test-PackageMocks {
+    $store=@{}
+    $actions=[Collections.Generic.List[string]]::new()
+    $badHash=$null
+    $failAdd=$false
+    $removeMode='ok'
+    $restartAdd=$false
+    $catalogs=@('NotSigned','NotSigned')
+    function Get-AuthenticodeSignature([string]$LiteralPath){
+        $i=if($LiteralPath -like '*g321peq.cat'){0}else{1}
+        [pscustomobject]@{Status=$catalogs[$i]}
+    }
+    function Get-Published([string]$Inf){
+        if($Inf -eq $badHash){throw 'Revision mismatch'}
+        $store[$Inf]
+    }
+    function Invoke-Pnp([string[]]$Arguments){
+        if($Arguments[0] -eq '/add-driver'){
+            $inf=$Arguments[1]
+            $actions.Add("add "+[IO.Path]::GetFileName($inf))
+            $store[$inf]=if($inf -eq $infs[0]){'oem92.inf'}else{'oem93.inf'}
+            if($failAdd -and $inf -eq $infs[1]){throw 'injected PnP failure'}
+            return $restartAdd
+        }
+        $published=$Arguments[1]
+        $actions.Add("remove "+$published)
+        if($removeMode -eq 'fail'){throw 'injected delete failure'}
+        if($removeMode -eq 'pending'){return $false}
+        foreach($k in @($store.Keys)){if($store[$k] -eq $published){$store.Remove($k)}}
+        return $removeMode -eq 'restart'
+    }
+    function Expect-Failure([scriptblock]$Run,[string]$Pattern){
+        try{& $Run | Out-Null}
+        catch{if($_.Exception.Message -like $Pattern){return};throw}
+        throw "Expected failure: $Pattern"
+    }
+    Assert-UnsignedRehearsal
+    Expect-Failure {Assert-InstallCatalogs} 'Trusted signed catalog required:*'
+    $catalogs[1]='Valid'
+    Expect-Failure {Assert-UnsignedRehearsal} 'Unsigned rehearsal requires*'
+    $catalogs[0]='Valid'
+    Expect-Failure {Assert-UnsignedRehearsal} 'Unsigned rehearsal requires*'
+    Assert-InstallCatalogs
+    if($actions.Count){throw 'Signing checks invoked PnP.'}
+    if(Install-Pair){throw 'Unexpected restart.'}
+    Remove-Pair
+    Remove-Pair
+    if($store.Count -or ($actions -join '|') -ne 'add g321peq.inf|add g321extension.inf|remove oem93.inf|remove oem92.inf'){throw 'Install/remove order mismatch'}
+    foreach($badHash in $infs){
+        $actions.Clear()
+        $store[$infs[0]]='oem92.inf'
+        $store[$infs[1]]='oem93.inf'
+        Expect-Failure {Remove-Pair} 'Revision mismatch'
+        if($actions.Count -or $store.Count -ne 2){throw 'Revision mismatch allowed partial removal'}
+    }
+    $badHash=$null
+    foreach($removeMode in @('pending','restart')){
+        $actions.Clear()
+        Expect-Failure {Remove-Pair} 'Removal pending*'
+        if($actions.Count -ne 1 -or !$store[$infs[0]]){throw 'Pending extension did not protect component'}
+    }
+    $removeMode='ok'
+    $store.Clear()
+    $restartAdd=$true
+    if(!(Install-Pair) -or $store.Count -ne 1 -or !$store[$infs[0]]){throw 'Component restart did not pause installation'}
+    $restartAdd=$false
+    $store.Clear()
+    $failAdd=$true
+    foreach($preexisting in @($false,$true)){
+        if($preexisting){$store[$infs[0]]='oem92.inf'}
+        Expect-Failure {Install-Pair} 'injected PnP failure'
+        if($store.Count -ne [int]$preexisting -or $store.ContainsKey($infs[1])){throw 'Rollback ownership mismatch'}
+    }
+    $store.Clear()
+    $removeMode='fail'
+    Expect-Failure {Install-Pair} 'Install failed:*injected PnP failure*Rollback incomplete:*injected delete failure*'
+    if($store.Count -ne 2){throw 'Failed rollback detached the dependent component'}
+    'PASS: mock signature guards, paired preflight, ordering, restart and rollback ownership/errors.'
+}
+Test-PackageMocks
+if($MockOnly){return}
+$user=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if($user.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Use a non-elevated PowerShell for rehearsal.'}
+$packageInfs=@((Join-Path $Package 'component/g321peq.inf'),(Join-Path $Package 'extension/g321extension.inf'))
+Assert-UnsignedRehearsal $packageInfs
+for($i=0;$i -lt 2;$i++){
+    if((Get-FileHash -LiteralPath $packageInfs[$i]).Hash -ne (Get-FileHash -LiteralPath $infs[$i]).Hash){
+        throw 'INF differs from trusted source. Rehearsal refused.'
     }
 }
-foreach($name in @('Default','Presence + Treble','Bass Boost','Talking','Gaming')){
-    $relative='preset/'+$name+'.json'
-    $path=Join-Path $Package $relative
-    $data=Get-Content -Raw -Encoding UTF8 -LiteralPath $path | ConvertFrom-Json
-    if($data.version -ne 1 -or $null -eq $data.bands -or $null -eq $data.preamp -or $null -eq $data.bypass){
-        throw "Invalid bundled preset: $relative"
-    }
-    if($manifest[$relative] -ne (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash){
-        throw "Preset is missing from SHA256SUMS or changed: $relative"
-    }
-}
-$relative='preset/SOURCES.md'
-$path=Join-Path $Package $relative
-if(!(Test-Path -LiteralPath $path -PathType Leaf) -or !$manifest.ContainsKey($relative) -or
-    $manifest[$relative] -ne (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash){
-    throw "Missing or changed preset attribution: $relative"
-}
-if($PresetsOnly){'PASS: bundled preset JSON, attribution and SHA-256.';return}
-. (Join-Path $Package 'Manage-G321.ps1')
 $target=Get-Target
 if($target.PEQ){throw 'Unsigned rehearsal expects the baseline target.'}
-try{
-    & (Join-Path $Package 'Manage-G321.ps1') Install
-    throw 'Unsigned install accepted.'
-}catch{if($_.Exception.Message -notlike 'Trusted signed catalog required:*'){throw}}
-foreach($inf in $infs){
-    $cat=[IO.Path]::ChangeExtension($inf,'cat')
-    if((Get-AuthenticodeSignature -LiteralPath $cat).Status -ne 'NotSigned'){throw 'Expected an unsigned catalog.'}
-}
 # Exercise the actual strings, property types and section references using SetupAPI.
 # The INF is restricted to the packaged RenderChain and the destination is a new HKCU key.
 Add-Type @"
@@ -65,32 +144,4 @@ try{
         if(($root.GetSubKeyNames() -join '|') -ne 'FX'){throw 'Unexpected interface keys.'}
     }finally{[G321InfTest]::SetupCloseInfFile($h)}
 }finally{$root.Close();[Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($leaf)}
-# Rehearse the controller with an in-memory driver store and injected PnP failure.
-$store=@{}
-$actions=[Collections.Generic.List[string]]::new()
-function Get-Published([string]$Inf){$store[$Inf]}
-function Invoke-Pnp([string[]]$Arguments){
-    if($Arguments[0] -eq '/add-driver'){
-        $inf=$Arguments[1]
-        $actions.Add("add "+[IO.Path]::GetFileName($inf))
-        $store[$inf]=if($inf -eq $infs[0]){'oem92.inf'}else{'oem93.inf'}
-        if($fail -and $inf -eq $infs[1]){throw 'injected PnP failure'}
-    }else{
-        $published=$Arguments[1]
-        $actions.Add("remove "+$published)
-        foreach($k in @($store.Keys)){if($store[$k] -eq $published){$store.Remove($k)}}
-    }
-}
-$fail=$false
-Install-Pair
-Remove-Owned $infs[1]
-Remove-Owned $infs[0]
-Remove-Owned $infs[0]
-if($store.Count -or ($actions -join '|') -ne 'add g321peq.inf|add g321extension.inf|remove oem93.inf|remove oem92.inf'){throw 'Install/remove order mismatch'}
-$fail=$true
-foreach($preexisting in @($false,$true)){
-    if($preexisting){$store[$infs[0]]='oem92.inf'}
-    try{Install-Pair;throw 'Failure was not propagated'}catch{if($_.Exception.Message -ne 'injected PnP failure'){throw}}
-    if($store.Count -ne [int]$preexisting -or $store.ContainsKey($infs[1])){throw 'Rollback ownership mismatch'}
-}
-"PASS: actual INF registry types, G321 baseline, unsigned refusal, install/remove order, retry and partial rollback."
+'PASS: unsigned package, baseline device, trusted INF property types in HKCU.'

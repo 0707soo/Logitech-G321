@@ -60,26 +60,63 @@ function Get-Published([string]$Inf) {
         return $pkg.Driver
     }
 }
+function Assert-InstallCatalogs {
+    foreach($inf in $infs){
+        $cat=[IO.Path]::ChangeExtension($inf,'cat')
+        if((Get-AuthenticodeSignature -LiteralPath $cat).Status -ne 'Valid'){throw "Trusted signed catalog required: $cat"}
+    }
+}
+function Assert-UnsignedRehearsal([string[]]$Inputs=$infs) {
+    foreach($inf in $Inputs){
+        $cat=[IO.Path]::ChangeExtension($inf,'cat')
+        if((Get-AuthenticodeSignature -LiteralPath $cat).Status -ne 'NotSigned'){throw "Unsigned rehearsal requires unsigned catalogs: $cat"}
+    }
+}
+function Get-PackageState {
+    # Validate both identities before making any change, including during Remove.
+    $state=@{}
+    foreach($inf in $infs){$state[$inf]=Get-Published $inf}
+    $state
+}
 function Invoke-Pnp([string[]]$Arguments) {
     & "$env:SystemRoot\System32\pnputil.exe" @Arguments | Out-Host
-    if($LASTEXITCODE -eq 3010){Write-Warning 'Windows requested a restart.'}
-    elseif($LASTEXITCODE -ne 0){throw "PnPUtil exit $LASTEXITCODE ($Arguments)"}
+    if($LASTEXITCODE -eq 3010){return $true}
+    if($LASTEXITCODE -ne 0){throw "PnPUtil exit $LASTEXITCODE ($Arguments)"}
+    return $false
 }
-function Remove-Owned([string]$Inf) {
-    $published=Get-Published $Inf
-    if($published){Invoke-Pnp @('/delete-driver',$published,'/uninstall')}
+function Remove-Pair([hashtable]$Preserve=@{}) {
+    $state=Get-PackageState
+    foreach($inf in @($infs[1],$infs[0])){
+        $published=$state[$inf]
+        if(!$published -or $Preserve[$inf]){continue}
+        if($inf -eq $infs[0] -and (Get-Published $infs[1])){
+            throw 'Extension still staged. Component retained; inspect package state before retrying.'
+        }
+        if((Get-Published $inf) -ne $published){throw "Package changed before removal: $inf"}
+        if(Invoke-Pnp @('/delete-driver',$published,'/uninstall')){
+            throw "Removal pending for $published. Restart Windows, then check the remaining packages."
+        }
+        if(Get-Published $inf){throw "Removal pending for $published. Check Status before retrying."}
+    }
 }
 function Install-Pair {
-    $before=@{}
-    foreach($inf in $infs){$before[$inf]=Get-Published $inf}
+    $before=Get-PackageState
+    if($before[$infs[1]] -and !$before[$infs[0]]){
+        throw 'Extension present without component. Resolve the incomplete installation before retrying.'
+    }
     try {
         foreach($inf in $infs){
-            Invoke-Pnp @('/add-driver',$inf,'/install')
+            $restart=Invoke-Pnp @('/add-driver',$inf,'/install')
             if(!(Get-Published $inf)){throw "Could not confirm staged package $inf"}
+            if($restart){return $true}
         }
+        return $false
     } catch {
         $failure=$_
-        foreach($inf in @($infs[1],$infs[0])){if(!$before[$inf]){Remove-Owned $inf}}
+        try{Remove-Pair -Preserve $before}
+        catch{
+            throw "Install failed: $($failure.Exception.Message) Rollback incomplete: $($_.Exception.Message) Check the driver store before retrying."
+        }
         throw $failure
     }
 }
@@ -101,12 +138,7 @@ function Invoke-Management {
         foreach($inf in $infs){$cat=[IO.Path]::ChangeExtension($inf,'cat');[pscustomobject]@{Catalog=$cat;Signature=if(Test-Path -LiteralPath $cat){(Get-AuthenticodeSignature -LiteralPath $cat).Status.ToString()}else{'Missing'}}}
         return
     }
-    if($Action -eq 'Install'){
-        foreach($inf in $infs){
-            $cat=[IO.Path]::ChangeExtension($inf,'cat')
-            if((Get-AuthenticodeSignature -LiteralPath $cat).Status -ne 'Valid'){throw "Trusted signed catalog required: $cat"}
-        }
-    }
+    if($Action -eq 'Install'){Assert-InstallCatalogs}
     $admin=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     if(!$admin.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run the requested package operation in an elevated x64 PowerShell.'}
     $mutex=[Threading.Mutex]::new($false,'Global\G321Control-Package-D22C0B6A')
@@ -115,8 +147,7 @@ function Invoke-Management {
         try{$owns=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$owns=$true}
         if(!$owns){throw 'Another package operation is active.'}
         if($Action -eq 'Remove'){
-            Remove-Owned $infs[1]
-            Remove-Owned $infs[0]
+            Remove-Pair
             foreach($inf in $infs){if(Get-Published $inf){throw "Removal pending for $inf"}}
             'Packages removed or already absent. Reconnect and run Status to verify endpoint restoration.'
             return
@@ -125,8 +156,12 @@ function Invoke-Management {
         $backup=(& (Join-Path $PSScriptRoot 'Backup-G321.ps1') -Directory (Join-Path $env:ProgramFiles 'G321 Control/Backups') | Select-Object -Last 1).Path
         Write-Host "Backup: $backup"
         # Backup-G321 compares two independent exports. Recovery rehearsals run unprivileged.
-        if((Get-Target).Endpoint -ne $target.Endpoint){throw 'Endpoint changed while backing up.'}
-        Install-Pair
+        $manifest=Get-Content -LiteralPath (Join-Path $backup 'manifest.json') -Raw | ConvertFrom-Json
+        if($manifest.endpoint -ne $target.Endpoint -or (Get-Target).Endpoint -ne $target.Endpoint){throw 'Endpoint changed while backing up.'}
+        if(Install-Pair){
+            Write-Warning 'Staging requires a restart. Restart Windows, run Status and retry Install if PEQ is not registered.'
+            return
+        }
         'Driver packages staged. Run Status after PnP settles or after a requested restart to confirm PEQ binding.'
     }finally{if($owns){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }

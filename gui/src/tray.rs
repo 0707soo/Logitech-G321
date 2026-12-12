@@ -133,6 +133,42 @@ impl Battery {
     }
 }
 
+// Decode shell callbacks and menu results without a running Explorer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Action {
+    Restore,
+    Menu,
+    Exit,
+    Dismiss,
+    Ignore,
+}
+
+fn callback(w: usize, l: isize) -> Action {
+    let id = (l as u32) >> 16;
+    let event = l as u32 & 0xffff;
+    let legacy = id == 0 && w == ICON_ID as usize;
+    if id != ICON_ID && !legacy {
+        return Action::Ignore;
+    }
+    match event {
+        WM_LBUTTONUP | NIN_SELECT | KEY_SELECT => Action::Restore,
+        WM_CONTEXTMENU => Action::Menu,
+        WM_RBUTTONUP if legacy => Action::Menu,
+        _ => Action::Ignore,
+    }
+}
+
+const MENU_OPEN: usize = 1;
+const MENU_EXIT: usize = 2;
+
+fn menu_choice(command: i32) -> Action {
+    match command as usize {
+        MENU_OPEN => Action::Restore,
+        MENU_EXIT => Action::Exit,
+        _ => Action::Dismiss,
+    }
+}
+
 #[derive(Default)]
 pub struct Tray {
     hwnd: HWND,
@@ -216,14 +252,20 @@ impl Tray {
                 true
             }
             CALLBACK if self.installed => {
-                let id = (l as u32) >> 16;
-                let event = l as u32 & 0xffff;
-                let legacy = id == 0 && w == ICON_ID as usize;
-                if IsWindowEnabled(h) != 0 && (id == ICON_ID || legacy) {
-                    match event {
-                        WM_LBUTTONUP | NIN_SELECT | KEY_SELECT => restore(h),
-                        WM_CONTEXTMENU => self.menu(h),
-                        WM_RBUTTONUP if legacy => self.menu(h),
+                if IsWindowEnabled(h) != 0 {
+                    let mut action = callback(w, l);
+                    if action == Action::Menu {
+                        action = self.menu(h);
+                    }
+                    match action {
+                        Action::Restore => restore(h),
+                        Action::Exit => {
+                            // Go through the same unsaved-edit check as the close button.
+                            PostMessageW(h, WM_CLOSE, 0, 0);
+                        }
+                        Action::Dismiss => {
+                            Shell_NotifyIconW(NIM_SETFOCUS, &self.data());
+                        }
                         _ => {}
                     }
                 }
@@ -238,17 +280,17 @@ impl Tray {
         }
     }
 
-    unsafe fn menu(&self, h: HWND) {
+    unsafe fn menu(&self, h: HWND) -> Action {
         let mut pos = POINT::default();
         if GetCursorPos(&mut pos) == 0 {
-            return;
+            return Action::Dismiss;
         }
         let menu = CreatePopupMenu();
         if menu.is_null() {
-            return;
+            return Action::Dismiss;
         }
-        AppendMenuW(menu, MF_STRING, 1, w!("열기"));
-        AppendMenuW(menu, MF_STRING, 2, w!("종료"));
+        AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("열기"));
+        AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("종료"));
         SetForegroundWindow(h);
         let choice = TrackPopupMenu(
             menu,
@@ -261,15 +303,7 @@ impl Tray {
         );
         PostMessageW(h, WM_NULL, 0, 0);
         DestroyMenu(menu);
-        match choice {
-            1 => restore(h),
-            2 => {
-                PostMessageW(h, WM_CLOSE, 0, 0);
-            }
-            _ => {
-                Shell_NotifyIconW(NIM_SETFOCUS, &self.data());
-            }
-        }
+        menu_choice(choice)
     }
 
     fn remove(&mut self) {
@@ -297,6 +331,25 @@ unsafe fn restore(h: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn v4_packed_callbacks_and_menu_choices() {
+        let packed = |event| ((ICON_ID << 16) | event) as isize;
+        // v4 wParam carries coordinates, not the icon ID.
+        for event in [NIN_SELECT, KEY_SELECT, WM_LBUTTONUP] {
+            assert_eq!(callback(0x0345_0234, packed(event)), Action::Restore);
+        }
+        assert_eq!(callback(0, packed(WM_CONTEXTMENU)), Action::Menu);
+        assert_eq!(callback(0, packed(WM_RBUTTONUP)), Action::Ignore);
+        assert_eq!(callback(1, WM_RBUTTONUP as isize), Action::Menu);
+        assert_eq!(
+            callback(1, ((2 << 16) | NIN_SELECT) as isize),
+            Action::Ignore
+        );
+        assert_eq!(menu_choice(1), Action::Restore);
+        assert_eq!(menu_choice(2), Action::Exit);
+        assert_eq!(menu_choice(0), Action::Dismiss);
+    }
+
     #[test]
     fn unknown_and_disconnected_are_not_zero() {
         assert_eq!(

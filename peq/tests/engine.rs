@@ -212,3 +212,31 @@ fn reject_invalid_configuration_and_skip_disabled_bands() {
     assert!(Plan::new(48000, &[], Preamp::Manual(f64::NAN)).is_err());
     assert!(Processor::new(Plan::new(48000, &[], UNITY).unwrap(), 0).is_err());
 }
+
+#[test]
+fn nonfinite_input_and_pcm_overflow_reset_only_the_affected_channel() {
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+        let plan = || Plan::new(48000, &CLARITY, Preamp::Manual(24.)).unwrap();
+        let mut stereo = Processor::new(plan(), 2).unwrap();
+        let mut reference = Processor::new(plan(), 1).unwrap();
+        let mut expected = [0.01, 0., 0., 0.01];
+        reference.process(&mut expected).unwrap();
+        let mut first = [0.01, 0.01, invalid, 0.];
+        stereo.process(&mut first).unwrap();
+        assert_eq!(first[2], 0.);
+        assert_eq!(first[3], expected[1]);
+        let mut next = [0., 0., 0.01, 0.01];
+        stereo.process(&mut next).unwrap();
+        assert_eq!(next, [0., expected[2], expected[0], expected[3]]);
+    }
+}
+
+#[test]
+fn bypass_is_bit_exact_even_on_unusual_pcm() {
+    let mut processor = Processor::new(Plan::new(48000, &CLARITY, UNITY).unwrap(), 1).unwrap();
+    let mut samples = [f32::NAN, -0., f32::INFINITY, f32::NEG_INFINITY, f32::MAX];
+    let original = samples.map(f32::to_bits);
+    processor.set_bypass(true);
+    processor.process(&mut samples).unwrap();
+    assert_eq!(samples.map(f32::to_bits), original);
+}

@@ -1,48 +1,92 @@
-﻿param([Parameter(Mandatory)][string]$InfVerif,[Parameter(Mandatory)][string]$Inf2Cat)
+﻿[CmdletBinding(DefaultParameterSetName='Build')]
+param(
+    [Parameter(Mandatory,ParameterSetName='Build')][string]$InfVerif,
+    [Parameter(Mandatory,ParameterSetName='Build')][string]$Inf2Cat,
+    [Parameter(Mandatory,ParameterSetName='Signed')][string]$SignedPackage,
+    [Parameter(Mandatory,ParameterSetName='Signed')][string]$SignTool
+)
 $ErrorActionPreference='Stop'
-$verify=(Resolve-Path -LiteralPath $InfVerif).Path
-$catalog=(Resolve-Path -LiteralPath $Inf2Cat).Path
 $project=Split-Path $PSScriptRoot
+. (Join-Path $project 'package/PackageFiles.ps1')
+$signed=$PSCmdlet.ParameterSetName -eq 'Signed'
+if($signed){
+    $source=(Resolve-Path -LiteralPath $SignedPackage).Path
+    $sign=(Resolve-Path -LiteralPath $SignTool).Path
+}else{
+    $verify=(Resolve-Path -LiteralPath $InfVerif).Path
+    $catalog=(Resolve-Path -LiteralPath $Inf2Cat).Path
+}
 Push-Location $project
 try{
-    & cargo build --release --workspace --locked
-    if($LASTEXITCODE){throw 'Release build failed.'}
     $out=New-Item -ItemType Directory -Path ("target/packages/"+[guid]::NewGuid().ToString('N')+'/G321-Control-Win10-x64')
-    Copy-Item package/component,package/extension $out -Recurse
-    Copy-Item target/release/g321_apo.dll (Join-Path $out 'component')
-    Copy-Item package/Manage-G321.ps1,package/DEPLOYMENT.md,tools/Backup-G321.ps1,tools/Test-G321Recovery.ps1 $out
-    Copy-Item target/release/g321-control-gui.exe,target/release/g321-control.exe,MILESTONES.md,DEVICE_PROTOCOL.md $out
-    $presetDir=New-Item -ItemType Directory -Path (Join-Path $out 'preset')
-    foreach($name in @('Default','Presence + Treble','Bass Boost','Talking','Gaming')){
-        Copy-Item -LiteralPath (Join-Path $project ('preset/'+$name+'.json')) -Destination $presetDir.FullName
+    foreach($subdir in @('component','extension','preset')){
+        New-Item -ItemType Directory -Path (Join-Path $out $subdir) | Out-Null
     }
-    Copy-Item -LiteralPath (Join-Path $project 'preset/SOURCES.md') -Destination $presetDir.FullName
-    $readme=(Get-Content -Raw -Encoding UTF8 README.md).Replace('](package/DEPLOYMENT.md)','](DEPLOYMENT.md)')
-    Set-Content -Encoding UTF8 -LiteralPath (Join-Path $out 'README.md') -Value $readme
-    $metadata=& cargo metadata --locked --offline --format-version 1 --filter-platform x86_64-pc-windows-msvc
-    if($LASTEXITCODE){throw 'Cargo dependency inventory failed.'}
-    $notices=foreach($crate in ($metadata | ConvertFrom-Json).packages | Where-Object source){
-        $root=Split-Path $crate.manifest_path
-        $files=@(Get-ChildItem -LiteralPath $root -File | Where-Object Name -match '^(license|notice|copying|unlicense)')
-        if($crate.name -eq 'hidapi'){$files+=@(Get-ChildItem -LiteralPath (Join-Path $root 'etc/hidapi') -File -Filter 'LICENSE*')}
-        if(!$files.Count){throw "Missing notices for $($crate.name)"}
-        foreach($file in $files){
-            "$($crate.name) $($crate.version) / $($file.FullName.Substring($root.Length+1))"
-            Get-Content -Raw -Encoding UTF8 -LiteralPath $file.FullName
+    if($signed){
+        # Rebuild in a new directory. Do not overwrite the original ZIP or regenerate signed CATs.
+        Assert-PackageFiles $source -AfterSigning
+        foreach($script in @('package/Manage-G321.ps1','tools/Backup-G321.ps1','tools/Test-G321Recovery.ps1')){
+            $file=Join-Path $source (Split-Path $script -Leaf)
+            if((Get-FileHash -LiteralPath $file).Hash -ne (Get-FileHash -LiteralPath $script).Hash){
+                throw "Package script differs from this checkout: $script"
+            }
         }
+        foreach($file in $PackageFiles){
+            Copy-Item -LiteralPath (Join-Path $source $file) -Destination (Join-Path $out $file)
+        }
+        foreach($inf in @('component/g321peq.inf','extension/g321extension.inf')){
+            $cat=Join-Path $out ([IO.Path]::ChangeExtension($inf,'cat'))
+            if((Get-AuthenticodeSignature -LiteralPath $cat).Status -ne 'Valid'){throw "Invalid catalog: $cat"}
+            $members=@($inf)
+            if($inf -eq 'component/g321peq.inf'){$members+='component/g321_apo.dll'}
+            foreach($member in $members){
+                & $sign verify /v /kp /c $cat (Join-Path $out $member)
+                if($LASTEXITCODE){throw "Signature verification failed: $member"}
+            }
+        }
+        $kind='signed'
+    }else{
+        $triple='x86_64-pc-windows-msvc'
+        $target=Join-Path $project 'target'
+        & cargo build --release --workspace --locked --target $triple --target-dir $target
+        if($LASTEXITCODE){throw 'Release build failed.'}
+        $release=Join-Path $target "$triple/release"
+        Copy-Item -LiteralPath 'package/component/g321peq.inf' -Destination (Join-Path $out 'component')
+        Copy-Item -LiteralPath 'package/extension/g321extension.inf' -Destination (Join-Path $out 'extension')
+        Copy-Item -LiteralPath (Join-Path $release 'g321_apo.dll') -Destination (Join-Path $out 'component')
+        Copy-Item package/Manage-G321.ps1,package/DEPLOYMENT.md,tools/Backup-G321.ps1,tools/Test-G321Recovery.ps1 $out
+        Copy-Item (Join-Path $release 'g321-control-gui.exe'),(Join-Path $release 'g321-control.exe') $out
+        Copy-Item MILESTONES.md,DEVICE_PROTOCOL.md $out
+        foreach($file in ($PresetFiles + 'preset/SOURCES.md')){
+            Copy-Item -LiteralPath (Join-Path $project $file) -Destination (Join-Path $out $file)
+        }
+        $readme=(Get-Content -Raw -Encoding UTF8 README.md).Replace('](package/DEPLOYMENT.md)','](DEPLOYMENT.md)')
+        Set-Content -Encoding UTF8 -LiteralPath (Join-Path $out 'README.md') -Value $readme
+        $metadata=& cargo metadata --locked --offline --format-version 1 --filter-platform $triple
+        if($LASTEXITCODE){throw 'Cargo dependency inventory failed.'}
+        $notices=foreach($crate in ($metadata | ConvertFrom-Json).packages | Where-Object source){
+            $root=Split-Path $crate.manifest_path
+            $files=@(Get-ChildItem -LiteralPath $root -File | Where-Object Name -match '^(license|notice|copying|unlicense)')
+            if($crate.name -eq 'hidapi'){$files+=@(Get-ChildItem -LiteralPath (Join-Path $root 'etc/hidapi') -File -Filter 'LICENSE*')}
+            if(!$files.Count){throw "Missing notices for $($crate.name)"}
+            foreach($file in $files){
+                "$($crate.name) $($crate.version) / $($file.FullName.Substring($root.Length+1))"
+                Get-Content -Raw -Encoding UTF8 -LiteralPath $file.FullName
+            }
+        }
+        Set-Content -Encoding UTF8 -LiteralPath (Join-Path $out 'THIRD-PARTY-NOTICES.txt') -Value $notices
+        foreach($inf in Get-ChildItem -LiteralPath $out -Filter '*.inf' -Recurse){
+            & $verify /u $inf.FullName
+            if($LASTEXITCODE){throw "InfVerif failed: $inf"}
+            & $catalog "/driver:$($inf.DirectoryName)" /os:10_VB_X64
+            if($LASTEXITCODE){throw "Inf2Cat failed: $inf"}
+        }
+        $kind='unsigned'
     }
-    Set-Content -Encoding UTF8 -LiteralPath (Join-Path $out 'THIRD-PARTY-NOTICES.txt') -Value $notices
-    foreach($inf in Get-ChildItem -LiteralPath $out -Filter '*.inf' -Recurse){
-        & $verify /u $inf.FullName
-        if($LASTEXITCODE){throw "InfVerif failed: $inf"}
-        & $catalog "/driver:$($inf.DirectoryName)" /os:10_VB_X64
-        if($LASTEXITCODE){throw "Inf2Cat failed: $inf"}
-    }
-    $sums=Get-ChildItem -LiteralPath $out -Recurse -File | Sort-Object FullName | ForEach-Object {
-        ((Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()+'  '+$_.FullName.Substring($out.FullName.Length+1).Replace('\','/'))
-    }
+    $sums=Get-PackageHashes $out.FullName
     [IO.File]::WriteAllLines((Join-Path $out 'SHA256SUMS.txt'), [string[]]$sums, [Text.UTF8Encoding]::new($false))
-    $zip=Join-Path $out.Parent.FullName 'G321-Control-Win10-x64-unsigned.zip'
+    Assert-PackageFiles $out.FullName
+    $zip=Join-Path $out.Parent.FullName "G321-Control-Win10-x64-$kind.zip"
     Compress-Archive -LiteralPath $out.FullName -DestinationPath $zip
     Get-Item -LiteralPath $zip
 }finally{Pop-Location}

@@ -1,9 +1,9 @@
-use g321_peq::{Filter, Kind, Preamp};
+use g321_peq::{Filter, Kind, MAX_FILTERS, Preamp};
 use g321_settings::Settings;
 #[cfg(windows)]
 use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::Path,
@@ -15,9 +15,71 @@ use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 
+const AUTOEQ_MAX_BYTES: usize = 64 * 1024;
+const DATABASE: &str = "presets.json";
+pub const RECOVERY_MESSAGE: &str =
+    "presets.json을 온전히 읽지 못해 PC 저장을 잠갔습니다. 필요한 설정은 JSON으로 내보내세요.";
+
+#[derive(Default)]
+struct Database {
+    current: Settings,
+    named: BTreeMap<String, Settings>,
+    saved: bool,
+    read_only: bool,
+}
+
+fn valid_settings(value: serde_json::Value) -> Option<Settings> {
+    let settings: Settings = serde_json::from_value(value).ok()?;
+    settings.validate().ok()?;
+    Some(settings)
+}
+
+fn load_database(path: &Path) -> Database {
+    // A missing database is a first run. Anything unreadable or incomplete
+    // must never be replaced by a new, empty database on the next save.
+    let mut db = Database {
+        read_only: true,
+        ..Default::default()
+    };
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Database::default(),
+        Err(_) => return db,
+    };
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return db;
+    };
+    if !value.is_array() {
+        // A single portable preset may have been exported here by an older
+        // version. Let the user export it elsewhere, without migrating it.
+        if let Some(s) = valid_settings(value) {
+            db.current = s;
+        }
+        return db;
+    }
+    let exact_pair = value.as_array().is_some_and(|a| a.len() == 2);
+    if let Some(s) = value.get_mut(0).and_then(|v| valid_settings(v.take())) {
+        db.current = s;
+        db.saved = true;
+    }
+    if let Some(named) = value.get_mut(1).and_then(|v| v.as_object_mut()) {
+        db.read_only = !db.saved || !exact_pair;
+        for (name, v) in named {
+            if let Some(s) = valid_settings(v.take()) {
+                db.named.insert(name.clone(), s);
+            } else {
+                db.read_only = true;
+            }
+        }
+    }
+    db
+}
+
 pub struct Library {
     pub current: Settings,
     pub saved: bool,
+    pub read_only: bool,
     pub named: BTreeMap<String, Settings>,
     pub portable: BTreeMap<String, Settings>,
     pub warnings: Vec<String>,
@@ -29,6 +91,14 @@ impl Library {
     pub fn open() -> Result<Self, String> {
         let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LocalAppData 없음")?)
             .join("G321 Control");
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let bundled = exe
+            .parent()
+            .ok_or("실행 파일 경로를 확인할 수 없습니다.")?
+            .join("preset");
+        Self::open_at(dir, bundled)
+    }
+    fn open_at(dir: PathBuf, bundled: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let mut opts = OpenOptions::new();
         #[cfg(windows)]
@@ -39,28 +109,8 @@ impl Library {
             .write(true)
             .open(dir.join("editor.lock"))
             .map_err(|e| format!("편집기를 열 수 없습니다. 다른 창을 확인하세요. {e}"))?;
-        let (current, named, saved): (Settings, BTreeMap<String, Settings>, bool) =
-            match fs::read(dir.join("presets.json")) {
-                Ok(b) => {
-                    let (current, named) = serde_json::from_slice(&b)
-                        .map_err(|e| format!("프리셋 파일 오류: {e}"))?;
-                    (current, named, true)
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    (Settings::default(), BTreeMap::new(), false)
-                }
-                Err(e) => return Err(e.to_string()),
-            };
-        current.validate()?;
-        for s in named.values() {
-            s.validate()?;
-        }
+        let db = load_database(&dir.join(DATABASE));
         let user = dir.join("preset");
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let bundled = exe
-            .parent()
-            .ok_or("실행 파일 경로를 확인할 수 없습니다.")?
-            .join("preset");
         let folders = if bundled == user {
             vec![user]
         } else {
@@ -70,9 +120,10 @@ impl Library {
             portable: BTreeMap::new(),
             warnings: Vec::new(),
             folders,
-            current,
-            named,
-            saved,
+            current: db.current,
+            named: db.named,
+            saved: db.saved,
+            read_only: db.read_only,
             dir,
             _lock: lock,
         };
@@ -94,11 +145,41 @@ impl Library {
         self.warnings = warnings.clone();
         Ok(warnings)
     }
+    pub fn export(&self, path: &Path, settings: &Settings) -> Result<(), String> {
+        // Match only our directory. Resolve .., short directory names and
+        // junctions even on first run when the target file doesn't exist yet.
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("파일 이름을 확인하세요.")?;
+        let base = name
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches([' ', '.']);
+        if [DATABASE, "presets.tmp", "editor.lock"]
+            .iter()
+            .any(|n| base.eq_ignore_ascii_case(n))
+        {
+            let parent = path.parent().ok_or("내보낼 폴더를 확인하세요.")?;
+            let parent = fs::canonicalize(parent).map_err(|e| e.to_string())?;
+            let local = fs::canonicalize(&self.dir).map_err(|e| e.to_string())?;
+            if parent.as_os_str().eq_ignore_ascii_case(local.as_os_str()) {
+                return Err(
+                    "프로그램이 사용하는 파일입니다. 다른 이름이나 폴더를 선택하세요.".into(),
+                );
+            }
+        }
+        save_json(path, settings)
+    }
     pub fn save(&self) -> Result<(), String> {
+        if self.read_only {
+            return Err(RECOVERY_MESSAGE.into());
+        }
         let bytes =
             serde_json::to_vec_pretty(&(&self.current, &self.named)).map_err(|e| e.to_string())?;
         let temp = self.dir.join("presets.tmp");
-        let to = self.dir.join("presets.json");
+        let to = self.dir.join(DATABASE);
         let mut f = File::create(&temp).map_err(|e| e.to_string())?;
         f.write_all(&bytes)
             .and_then(|_| f.sync_all())
@@ -144,7 +225,7 @@ pub fn load_json(path: &Path) -> Result<Settings, String> {
     Settings::decode(text.strip_prefix('\u{feff}').unwrap_or(&text))
 }
 
-pub fn save_json(path: &Path, settings: &Settings) -> Result<(), String> {
+fn save_json(path: &Path, settings: &Settings) -> Result<(), String> {
     settings.validate()?;
     let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
     static SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -184,6 +265,7 @@ const SHIPPED: &[(&str, &str)] = &[
 
 fn scan_folders(folders: &[PathBuf]) -> (BTreeMap<String, Settings>, Vec<String>) {
     let mut found = BTreeMap::new();
+    let mut overrides = BTreeSet::new();
     let mut warnings = Vec::new();
     for (i, dir) in folders.iter().enumerate() {
         let entries = match fs::read_dir(dir) {
@@ -217,6 +299,17 @@ fn scan_folders(folders: &[PathBuf]) -> (BTreeMap<String, Settings>, Vec<String>
                 warnings.push(format!("{}: 파일 이름을 읽을 수 없습니다.", path.display()));
                 continue;
             };
+            // Windows resolves packaged filenames without regard to case.
+            // Keep user-supplied names untouched, including the second root.
+            let name = if i == 0
+                && let Some(&(canonical, _)) =
+                    SHIPPED.iter().find(|(n, _)| n.eq_ignore_ascii_case(name))
+            {
+                overrides.insert(canonical);
+                canonical
+            } else {
+                name
+            };
             // Namespace both roots: adding/removing a duplicate never renames another item.
             let key = format!(
                 "{} / {name}",
@@ -241,7 +334,7 @@ fn scan_folders(folders: &[PathBuf]) -> (BTreeMap<String, Settings>, Vec<String>
     if let Some(bundle_dir) = folders.first() {
         for &(name, json) in SHIPPED {
             let key = format!("실행 폴더 / {name}");
-            if found.contains_key(&key) {
+            if overrides.contains(name) {
                 continue;
             }
             // Do not silently replace a broken or inaccessible edited file.
@@ -259,7 +352,20 @@ fn scan_folders(folders: &[PathBuf]) -> (BTreeMap<String, Settings>, Vec<String>
     }
     (found, warnings)
 }
-pub fn import(text: &str) -> Result<Settings, String> {
+pub fn load_autoeq(path: &Path) -> Result<Settings, String> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|f| {
+            f.take((AUTOEQ_MAX_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > AUTOEQ_MAX_BYTES {
+        return Err("AutoEQ 파일은 64 KiB 이하만 가져올 수 있습니다.".into());
+    }
+    import(std::str::from_utf8(&bytes).map_err(|_| "UTF-8 텍스트가 필요합니다.")?)
+}
+fn import(text: &str) -> Result<Settings, String> {
     let mut s = Settings {
         bands: Vec::new(),
         preamp: Preamp::Manual(0.),
@@ -275,7 +381,7 @@ pub fn import(text: &str) -> Result<Settings, String> {
         if line.is_empty() {
             continue;
         }
-        let words: Vec<_> = line.split_whitespace().collect();
+        let words: Vec<_> = line.split_whitespace().take(13).collect();
         let err = || {
             format!(
                 "{}행: 지원하는 AutoEQ ParametricEQ 형식을 확인하세요.",
@@ -293,6 +399,9 @@ pub fn import(text: &str) -> Result<Settings, String> {
             || words[6] != "Hz"
         {
             return Err(err());
+        }
+        if s.bands.len() >= MAX_FILTERS {
+            return Err(format!("{}행: 필터는 최대 {MAX_FILTERS}개입니다.", i + 1));
         }
         let enabled = match words[2] {
             "ON" => true,
@@ -410,7 +519,11 @@ mod tests {
         assert!(after["실행 폴더 / Presence + Treble"].bands.is_empty());
         assert_eq!(after["사용자 폴더 / Presence + Treble"].bands.len(), 5);
         fs::remove_file(dirs[1].join("Presence + Treble.JSON")).unwrap();
-        assert!(!scan_folders(&dirs).0.contains_key("사용자 폴더 / Presence + Treble"));
+        assert!(
+            !scan_folders(&dirs)
+                .0
+                .contains_key("사용자 폴더 / Presence + Treble")
+        );
     }
     #[test]
     fn reads_powershell_utf8_bom_for_each_shipped_file() {
@@ -438,5 +551,94 @@ mod tests {
         assert_eq!(s.bands[0].hz, 250.);
         assert!(import("GraphicEQ: 20 0").is_err());
         assert!(import(&"Filter 1: ON PK Fc 250 Hz Gain -3 dB Q 0.9\n".repeat(11)).is_err());
+    }
+
+    #[test]
+    fn first_export_does_not_take_over_the_database() {
+        let t = Temp::new();
+        let local = t.0.join("local");
+        let lib = Library::open_at(local.clone(), t.0.join("bundle")).unwrap();
+        assert!(!lib.saved && !lib.read_only);
+        for name in [
+            "presets.json",
+            "PRESETS.JSON",
+            "presets.json. ",
+            "presets.tmp",
+            "editor.lock",
+        ] {
+            assert!(
+                lib.export(&local.join("preset").join("..").join(name), &lib.current)
+                    .is_err()
+            );
+        }
+        assert!(!local.join(DATABASE).exists());
+        let backup = t.0.join(DATABASE);
+        lib.export(&backup, &lib.current).unwrap();
+        lib.save().unwrap();
+        assert!(load_json(&backup).is_ok());
+        let db = load_database(&local.join(DATABASE));
+        assert!(db.saved && !db.read_only);
+    }
+    #[test]
+    fn recover_valid_rows_without_replacing_damaged_database() {
+        let t = Temp::new();
+        let file = t.0.join(DATABASE);
+        let good = Settings {
+            bypass: true,
+            ..Default::default()
+        };
+        let damaged = serde_json::json!([good, {"ok": good, "broken": {}}]).to_string();
+        fs::write(&file, &damaged).unwrap();
+        let lib = Library::open_at(t.0.clone(), t.0.join("bundle")).unwrap();
+        assert!(lib.read_only && lib.current.bypass && lib.named["ok"].bypass);
+        assert_eq!(lib.named.len(), 1);
+        assert!(lib.save().is_err());
+        lib.export(&t.0.join("recovered.json"), &lib.named["ok"])
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), damaged);
+        drop(lib);
+        for (text, bypass) in [
+            ("[".to_string(), false),
+            (serde_json::to_string(&good).unwrap(), true),
+            (serde_json::json!([{}, {"ok": good}]).to_string(), false),
+        ] {
+            fs::write(&file, &text).unwrap();
+            let lib = Library::open_at(t.0.clone(), t.0.join("bundle")).unwrap();
+            assert!(lib.read_only && !lib.saved);
+            assert_eq!(lib.current.bypass, bypass);
+            assert!(lib.save().is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        }
+    }
+    #[test]
+    fn automatic_name_correction_only_applies_to_bundled_files() {
+        let t = Temp::new();
+        let dirs = [t.0.join("bundle"), t.0.join("user")];
+        for d in &dirs {
+            fs::create_dir(d).unwrap();
+            fs::write(d.join("dEfAuLt.JSON"), SHIPPED[1].1).unwrap();
+        }
+        let (list, warnings) = scan_folders(&dirs);
+        assert!(warnings.is_empty());
+        assert_eq!(list["실행 폴더 / Default"].bands.len(), 5);
+        assert!(list.contains_key("사용자 폴더 / dEfAuLt"));
+        fs::write(dirs[0].join("dEfAuLt.JSON"), "{}").unwrap();
+        assert!(!scan_folders(&dirs).0.contains_key("실행 폴더 / Default"));
+    }
+    #[test]
+    fn autoeq_enforces_size_and_count_while_reading() {
+        let t = Temp::new();
+        let file = t.0.join("test.txt");
+        let filter = "Filter 1: ON PK Fc 250 Hz Gain -3 dB Q 0.9\n";
+        let full = format!(
+            "{filter}#{}",
+            " ".repeat(AUTOEQ_MAX_BYTES - filter.len() - 1)
+        );
+        fs::write(&file, &full).unwrap();
+        assert_eq!(load_autoeq(&file).unwrap().bands.len(), 1);
+        fs::write(&file, full + " ").unwrap();
+        assert!(load_autoeq(&file).unwrap_err().contains("64 KiB"));
+        let input = filter.repeat(MAX_FILTERS + 1) + "invalid\n";
+        assert!(import(&input).unwrap_err().starts_with("11행"));
     }
 }

@@ -13,7 +13,7 @@ Windows 10 22H2 x64용 Logitech G321 LIGHTSPEED 배터리 모니터와 파라메
 
 - **이 PC에 편집값 저장**: 다음 실행 때 열릴 설정만 바꾼다. 불러온 프리셋은 바뀌지 않는다. 따라서 **수정됨**과 **이 PC: 저장됨**이 함께 표시될 수 있다.
 - **내 프리셋 이름**: 이름을 입력하고 **저장**을 누르면 개인 프리셋을 만들고 다음 실행 때 열릴 설정도 저장한다. 기존 프리셋을 남기려면 새 이름을 쓴다. 같은 이름의 개인 프리셋은 덮어쓰기를 확인한 경우에만 바뀐다. 배포된 JSON 파일은 수정하지 않는다.
-- **G321 출력에 설정 저장**: G321 재생 장치에 Windows 오디오 효과(APO)가 등록되어 있어야 한다. PC 저장과는 별개다. **저장값과 일치**는 현재 편집값이 출력 장치에 저장된 값과 같다는 뜻이다. Windows가 APO를 다시 초기화할 때 설정을 읽으므로 실제 소리에 반영됐다는 뜻은 아니다.
+- **G321 출력에 설정 저장**: G321 재생 장치에 Windows 오디오 효과(APO)가 등록되어 있고, 앱에 출력 설정을 쓸 권한이 있어야 한다. 권한이 없더라도 일반 사용자로 EQ를 편집하고 PC에 저장할 수 있다. 출력 설정이 마지막 조회 이후 바뀌었다면 먼저 새로 고침한다. PC 저장과는 별개다. **저장값과 일치**는 현재 편집값이 출력 장치에 저장된 값과 같다는 뜻이다. Windows가 APO를 다시 초기화할 때 설정을 읽으므로 실제 소리에 반영됐다는 뜻은 아니다.
 
 ## 배터리와 연결 상태
 
@@ -27,8 +27,8 @@ Windows 10 22H2 x64용 Logitech G321 LIGHTSPEED 배터리 모니터와 파라메
 - **Presence + Treble**: 저중음(250·500 Hz)을 줄이고, 2.5~4 kHz와 고음을 높인다.
 - **Bass Boost**, **Talking**, **Gaming**: MilcioSSQ가 MIT 라이선스로 공개한 범용 프리셋을 옮긴 것이다. 세 프리셋 모두 프리앰프의 **자동 보정**을 켜 두었다. Logitech 공식 설정이나 G321 실측 보정값은 아니다. [프리셋별 특징과 출처](preset/SOURCES.md)
 - JSON을 실행 파일 옆 `preset` 또는 `%LOCALAPPDATA%\G321 Control\preset`에 넣으면 실행 시 목록에 나타난다. 실행 중에 파일을 넣었다면 **다시 검색**을 누른다. 두 폴더에 같은 이름이 있어도 출처를 구분해 표시하며 형식이 잘못된 파일은 목록에서 제외하고 나머지는 그대로 불러온다.
-- 개별 파일은 **JSON 가져오기**로 열고, 현재 편집값은 **JSON 내보내기**로 옮길 수 있다. 내보낼 때 기존 파일을 덮어쓰지 않는다. 파일 형식은 기본 프리셋과 같은 UTF-8 JSON이다. AutoEQ ParametricEQ 텍스트 가져오기도 지원한다.
-- PC에 저장한 편집값과 내 프리셋은 `%LOCALAPPDATA%\G321 Control\presets.json`에 보관한다. 이전 버전의 파일도 그대로 읽는다. 다른 PC로 옮기려면 내 프리셋을 불러와 **JSON 내보내기**를 사용한다.
+- 개별 파일은 **JSON 가져오기**로 열고, 현재 편집값은 **JSON 내보내기**로 옮길 수 있다. 내보낼 때 기존 파일을 덮어쓰지 않으며, 앱의 내부 저장 파일과 같은 경로에는 저장할 수 없다. 파일 형식은 기본 프리셋과 같은 UTF-8 JSON이다. AutoEQ ParametricEQ 텍스트는 64 KiB 및 필터 10개 이내에서 가져올 수 있다.
+- PC에 저장한 편집값과 내 프리셋은 `%LOCALAPPDATA%\G321 Control\presets.json`에 보관한다. 이전 버전의 파일도 그대로 읽는다. 파일에 문제가 생기면 **이 PC: 읽기 전용**으로 표시하고 원본을 덮어쓰지 않는다. 읽을 수 있는 프리셋을 JSON으로 내보낸 뒤, 저장을 다시 사용하려면 앱을 닫고 기존 `presets.json`의 이름을 바꿔 보관한다. 앱을 다시 열어 내보낸 JSON을 가져온다. 다른 PC로 옮기려면 내 프리셋을 불러와 **JSON 내보내기**를 사용한다.
 
 | 배포 파일 | 용도 |
 |---|---|
@@ -77,9 +77,9 @@ G321 하드웨어 EQ 및 내부 저장 지원은 미확인이다. Windows 효과
 ```powershell
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
-cargo build --workspace --release --locked --offline
+cargo build --workspace --release --locked --offline --target x86_64-pc-windows-msvc --target-dir target
 cargo test --workspace --release --locked --offline
-.\tools\Test-Gui.ps1 -DeviceState Disconnected
+.\tools\Test-Gui.ps1 -DeviceState Disconnected -Executable .\target\x86_64-pc-windows-msvc\release\g321-control-gui.exe
 ```
 
 트레이 아이콘을 사용할 수 없는 환경에서는 일반 최소화와 복원을 확인하고 트레이 시험을 건너뛴다. 아이콘이 실제로 어떻게 보이는지와 우클릭 메뉴는 Windows에서 직접 확인한다. 유휴 자원 사용량도 측정하려면 `-MeasureIdle`을 추가한다.
@@ -90,7 +90,7 @@ cargo test --workspace --release --locked --offline
 $backup = (& .\tools\Backup-G321.ps1 | Select-Object -Last 1).Path
 $endpoint = (Get-Content -Raw (Join-Path $backup 'manifest.json') | ConvertFrom-Json).endpoint
 .\tools\Test-G321Recovery.ps1 -Backup $backup
-.\tools\Test-Apo.ps1 -Endpoint $endpoint -Benchmark
+.\tools\Test-Apo.ps1 -Endpoint $endpoint -Benchmark -Dll .\target\x86_64-pc-windows-msvc\release\g321_apo.dll
 ```
 
 최초 빌드 전에 Cargo 의존성을 받아야 한다. APO 호스트는 설치된 MSVC의 /O2로 빌드한다. 패키지 빌더는 전체 Release 바이너리를 복사하고 WDK InfVerif /u와 Inf2Cat을 실행한다. 출력 ZIP은 target/packages 아래에 생성된다.
@@ -100,7 +100,7 @@ $endpoint = (Get-Content -Raw (Join-Path $backup 'manifest.json') | ConvertFrom-
 .\tools\Test-G321Package.ps1 -Package <압축을 푼 패키지 경로> -PresetsOnly
 ```
 
-`-PresetsOnly`는 헤드셋 없이 압축을 푼 배포본에서 프리셋 5개와 출처 문서의 SHA-256을 확인한다. 장치가 있는 시험 환경에서만 이 옵션을 빼고 전체 패키지 시험을 진행한다.
+`-PresetsOnly`는 헤드셋 없이 프리셋 5개와 출처 문서의 SHA-256을 확인한다. `-ManifestOnly`는 압축을 푼 배포본의 전체 파일 목록과 체크섬을 확인한다. 이것만으로 패키지의 출처나 서명 신뢰가 확인되는 것은 아니다. 장치 없이 설치·제거 판단을 확인하려면 `Test-G321Package.ps1 -MockOnly`, PC의 레지스트리를 바꾸지 않고 복구 경로 변환을 확인하려면 `Test-G321Recovery.ps1 -SelfTest`를 사용한다. 전체 리허설은 별도 Windows 시험 환경에서만 진행한다.
 
 이전 배포판 회귀에서 HID·PEQ·AutoEQ 테스트 9개, GUI의 편집·그래프·Bypass·프리셋 저장·삭제·재시작, 독립 호스트의 대상 격리를 검증했다. 실제 활성 장치 중 G321 재생 1개가 허용되고 타 출력 4개와 캡처 3개가 제외됐다. MSVC 링커는 COM 내보내기 두 개에 PRIVATE 지정 권고(LNK4104)를 출력했다. 두 심벌을 포함한 DLL은 독립 호스트에서 정상 로드됐다.
 

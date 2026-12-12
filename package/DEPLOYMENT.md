@@ -16,7 +16,7 @@ Plan은 현재 G321 재생 엔드포인트의 ID, Microsoft SFX/MFX와 두 카�
 
 ## 서명 준비
 
-1. 배포 리비전과 DriverVer를 확정하고, Windows 10 x64용 Release DLL을 빌드한다. 두 INF에 지정한 CLSID·USB ID·ExtensionId를 검토한다. PowerShell 빌더는 각 INF에 InfVerif /u를 실행하고 Inf2Cat /os:10_VB_X64로 카탈로그를 만든다. 두 CAT은 이 시점에 미서명이다. 바이너리나 INF를 수정하면 카탈로그를 다시 만들어야 한다.
+1. 배포 리비전과 DriverVer를 확정하고, Windows 10 x64용 Release DLL을 빌드한다. 빌더는 x86_64-pc-windows-msvc 대상과 프로젝트의 target 폴더를 명시한다. 두 INF에 지정한 CLSID·USB ID·ExtensionId를 검토한다. PowerShell 빌더는 각 INF에 InfVerif /u를 실행하고 Inf2Cat /os:10_VB_X64로 카탈로그를 만든다. 두 CAT은 이 시점에 미서명이다. 바이너리나 INF를 수정하면 카탈로그를 다시 만들어야 한다.
 2. Microsoft Hardware Developer Program에 등록하고 Partner Center 조직에 유효한 인증서를 연결한다. 제출물 서명에는 계정·제출 유형이 허용하는 인증서와 SHA-256을 사용한다. 제출 인증서, PnP 카탈로그 신뢰, 보호된 오디오 프로세스에서 허용되는 서명 속성은 별개다. [인증서 요구사항](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/code-signing-reqs)
 3. 보호된 audiodg를 대상으로 하는 component INF는 DLL에 SignatureAttributes.PETrust를 요청한다. 해당 Windows 10 대상의 HLK 오디오·SysFX·장치 설치/제거 및 보호 미디어 관련 기능·시험 요구사항을 Partner Center에서 확인하고 지정된 테스트 환경에서 수행한다. 필요한 경우 Microsoft가 승인한 사전 프로덕션 서명을 사용해 시험한 뒤 HLK 결과와 두 연계 패키지를 제출한다. 일반 Authenticode 서명이나 단순 attestation 결과만으로 PETrust가 부여된다고 판단할 수 없다. 보호 기능 변경이나 테스트 서명 모드를 사용하는 단계는 이 배포 경로에 없다. [서명 방식](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/driver-signing-offerings) · [SignatureAttributes](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/inf-signatureattributes-section)
 4. Microsoft가 반환한 최종 INF·CAT·DLL을 각각 원래의 component/extension 폴더에 배치한다. 반환 후 CAT을 재생성하거나 파일을 수정하면 다시 검증해야 한다. Windows 10용 APO의 클래스는 SoftwareComponent이며 배포 레이블에는 Windows 10 상한을 지정한다. 타사 USB ID가 들어간 공개 배포에는 해당 HWID의 제출·배포 권한도 확인한다. 이 작업에서 계정 등록, 제출, 외부 공개는 수행하지 않았다. [Windows 10 배포](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/deploying-audio-processing-objects)
@@ -29,6 +29,19 @@ signtool verify /v /kp /c component\g321peq.cat component\g321_apo.dll
 signtool verify /v /kp /c extension\g321extension.cat extension\g321extension.inf
 ```
 
+### 서명본 다시 묶기
+
+신뢰할 수 있는 소스 체크아웃에서 아래 명령을 실행한다. 원본 미서명 ZIP은 보관하고, 별도 폴더에 압축을 풀어 4단계의 파일만 교체한다. 기존 SHA256SUMS.txt를 남겨 두어야 바뀌지 않아야 할 파일을 대조할 수 있다.
+
+```powershell
+.\tools\Build-G321Package.ps1 -SignedPackage <서명본 폴더> -SignTool <signtool.exe 경로>
+.\tools\Test-G321Package.ps1 -Package <새 ZIP을 푼 폴더> -ManifestOnly
+```
+
+빌더는 서명된 두 CAT과 소속 파일을 확인하고 새 체크섬과 ZIP을 만든다. `-ManifestOnly`는 파일 목록과 해시만 검사하며 배포자 신원이나 PETrust를 증명하지 않는다. ZIP 안의 스크립트를 검증용으로 실행하지 않는다.
+
+`Test-G321Package.ps1 -MockOnly`와 `Test-G321Recovery.ps1 -SelfTest`는 장치와 레지스트리를 건드리지 않는다. 옵션을 생략한 패키지 시험은 서명 전 빌드 전용이며, G321을 연결한 일반 사용자 PowerShell에서만 실행한다. 원본과 같은 INF인지 확인하고 소스 체크아웃의 확장 INF로 임시 HKCU 키를 시험한다. 실제 설치는 호출하지 않는다.
+
 ## 서명 후 설치와 복구
 
 관리자 x64 PowerShell에서 서명된 패키지 폴더로 이동한다.
@@ -38,9 +51,9 @@ signtool verify /v /kp /c extension\g321extension.cat extension\g321extension.in
 .\Manage-G321.ps1 -Action Status | Format-List
 ```
 
-관리자는 설치 전에 현재 Render 키와 권한을 %ProgramFiles%\G321 Control\Backups에 저장하고 두 번 내보낸 결과가 같은지 확인한다. 별도의 복원 리허설은 일반 사용자 PowerShell에서 Test-G321Recovery.ps1 -Backup <백업 폴더>로 수행한다. 리허설에는 쓰기 가능한 복사본을 사용한다. PnPUtil은 구성 요소를 먼저 스테이징한 뒤 확장을 적용한다. 설치 중 실패하면 이번 호출에서 새로 스테이징한 패키지만 역순으로 제거한다. Windows가 재시작을 요구하면 작업을 저장한 뒤 재시작하고 Status에서 PEQ=True와 원래 Microsoft CLSID 둘을 확인한다. 스테이징만으로는 로드나 음질 개선을 확정할 수 없다.
+관리자는 설치 전에 현재 Render 키와 권한을 %ProgramFiles%\G321 Control\Backups에 저장하고 두 번 내보낸 결과가 같은지 확인한다. 별도의 복원 리허설은 일반 사용자 PowerShell에서 Test-G321Recovery.ps1 -Backup <백업 폴더>로 수행한다. 복원 리허설은 백업 원본을 읽기만 하며, 모든 키 경로를 임시 HKCU 경로로 다시 만든다. 관리자 권한으로는 실행할 수 없다. PnPUtil은 구성 요소를 먼저 스테이징한 뒤 확장을 적용한다. 설치 중 실패하면 이번 호출에서 새로 스테이징한 패키지만 역순으로 제거한다. 확장 제거에 실패하거나 재시작이 필요하면 구성 요소를 남겨 둔다. 롤백이 끝나지 않았다면 표시된 두 오류와 남은 패키지를 확인한 뒤 다시 시도한다. Windows가 재시작을 요구하면 작업을 저장한 뒤 재시작하고 Status에서 PEQ=True와 원래 Microsoft CLSID 둘을 확인한다. 구성 요소 단계에서 중단된 경우 재시작 후 Status에서 PEQ=False이면 같은 버전으로 Install을 다시 실행한다. 스테이징만으로는 로드나 음질 개선을 확정할 수 없다.
 
-제거 시 같은 리비전의 패키지를 사용한다. 드라이버 저장소의 원본 INF 이름·공급자·파일 해시를 확인한 뒤 해당 oem 번호만 사용한다. 장치 분리 중에도 제거를 요청할 수 있다.
+제거 시 같은 리비전의 패키지를 사용한다. 두 패키지의 드라이버 저장소 원본 INF 이름·공급자·파일 해시를 모두 확인한 뒤 해당 oem 번호만 사용한다. 장치 분리 중에도 제거를 요청할 수 있다. 확장 제거에 재시작이 필요하면 재시작 후 같은 버전으로 Remove를 다시 실행한다.
 
 ```powershell
 .\Manage-G321.ps1 -Action Remove

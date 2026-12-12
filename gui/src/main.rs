@@ -14,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::mpsc::{self, Receiver},
+    time::{Duration, Instant},
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::{
@@ -114,6 +115,25 @@ fn same(a: &Settings, b: &Settings) -> bool {
     )
 }
 
+// Low/high-pass filters retain a dormant gain when the user switches back.
+// The control can be newer than the debounced preview or another input can
+// be temporarily invalid. Only fall back when the gain itself is invalid.
+fn dormant_gain(raw: &str, previous: f64) -> f64 {
+    raw.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| (-12.0..=12.0).contains(v))
+        .unwrap_or(previous)
+}
+
+#[test]
+fn filter_switch_preserves_pending_gain() {
+    assert_eq!(dormant_gain(" 9 ", -3.), 9.);
+    for invalid in ["", "-", "NaN", "13"] {
+        assert_eq!(dormant_gain(invalid, -3.), -3.);
+    }
+}
+
 fn local_name(name: &str) -> String {
     format!("내 프리셋 / {name}")
 }
@@ -127,6 +147,45 @@ struct Health {
     battery: g321_control::Battery,
     endpoint: Result<endpoint::Endpoint, String>,
 }
+// Dropping a receiver would not cancel a worker blocked in the driver.
+// Keep exactly one in flight. A stale worker can trigger one new scan,
+// but its snapshot must never re-enable Save or restore an old percentage.
+struct Pending {
+    rx: Receiver<Health>,
+    started: Instant,
+    stale: bool,
+    queued: bool,
+    timed_out: bool,
+}
+
+impl Pending {
+    fn expire(&mut self, elapsed: Duration) -> bool {
+        if self.timed_out || elapsed < Duration::from_secs(5) {
+            return false;
+        }
+        self.stale = true;
+        self.timed_out = true;
+        true
+    }
+}
+
+#[test]
+fn watchdog_expires_once_and_does_not_lose_a_queued_refresh() {
+    let (_tx, rx) = mpsc::channel();
+    let mut request = Pending {
+        rx,
+        started: Instant::now(),
+        stale: false,
+        queued: true,
+        timed_out: false,
+    };
+    assert!(!request.expire(Duration::from_millis(4999)));
+    assert!(!request.stale);
+    assert!(request.expire(Duration::from_secs(5)));
+    assert!(request.stale && request.timed_out && request.queued);
+    assert!(!request.expire(Duration::from_secs(10)));
+}
+
 struct Editor {
     // lib.current and lib.named only change in explicit save operations.
     lib: Library,
@@ -136,7 +195,7 @@ struct Editor {
     invalid: bool,
     selected: usize,
     plan: Plan,
-    pending: Option<Receiver<Health>>,
+    pending: Option<Pending>,
     endpoint: Option<Result<endpoint::Endpoint, String>>,
     notice: Option<device_notice::Registration>,
 }
@@ -145,7 +204,11 @@ impl Editor {
     // which preset was loaded when more than one has identical values.
     fn initial_source(lib: &Library) -> String {
         if !lib.saved {
-            return "Presence + Treble".into();
+            return if lib.read_only {
+                "복구 모드".into()
+            } else {
+                "내장 설정 / Presence + Treble".into()
+            };
         }
         let mut names = lib
             .named
@@ -177,7 +240,9 @@ impl Editor {
         };
         text(h, 231, &format!("편집 중: {marker}{}", self.source));
         enable(h, 233, changed);
-        let pc = if self.invalid {
+        let pc = if self.lib.read_only {
+            "읽기 전용"
+        } else if self.invalid {
             "입력 확인 필요"
         } else if self.pc_matches(&self.working) {
             "저장됨"
@@ -274,9 +339,7 @@ impl Editor {
                 .ok_or("필터 종류를 선택하세요.")?;
             f.enabled = checked(h, 212);
             f.hz = num(214)?;
-            if !matches!(f.kind, Kind::LowPass | Kind::HighPass) {
-                f.gain_db = num(215)?;
-            }
+            f.gain_db = num(215)?;
             f.q = num(216)?;
         }
         Ok(s)
@@ -356,7 +419,11 @@ impl Editor {
         text(
             h,
             224,
-            "편집기에 불러왔습니다. 새 이름으로 저장하면 내 프리셋이 추가됩니다.",
+            if self.lib.read_only {
+                presets::RECOVERY_MESSAGE
+            } else {
+                "편집기에 불러왔습니다. 새 이름으로 저장하면 내 프리셋이 추가됩니다."
+            },
         );
         Ok(true)
     }
@@ -411,7 +478,7 @@ impl Editor {
         enable(
             h,
             220,
-            select.is_some() && selected.as_ref().is_some_and(|(p, _)| !p),
+            !self.lib.read_only && select.is_some() && selected.as_ref().is_some_and(|(p, _)| !p),
         );
     }
     unsafe fn scan_presets(&mut self, h: HWND, report: bool) -> Result<(), String> {
@@ -440,9 +507,9 @@ impl Editor {
         Ok(())
     }
     unsafe fn invalidate_device(&mut self, h: HWND) {
-        // The receiver belongs to one device generation only. Late READY
-        // messages can only poll the latest receiver, never resurrect old data.
-        self.pending = None;
+        if let Some(pending) = &mut self.pending {
+            pending.stale = true;
+        }
         self.endpoint = None;
         enable(h, 225, false);
         text(h, 201, "연결 상태 및 배터리 조회 중…");
@@ -450,65 +517,105 @@ impl Editor {
         update_icon(h, tray::Battery::Unknown);
         self.summary(h);
     }
+    unsafe fn unavailable(&mut self, h: HWND, reason: &str) {
+        self.endpoint = Some(Err(reason.into()));
+        enable(h, 225, false);
+        text(h, 201, "배터리 확인 불가");
+        text(
+            h,
+            203,
+            &format!("재생 장치: {reason} · 이 PC에서 편집 가능"),
+        );
+        update_icon(h, tray::Battery::Unknown);
+        self.summary(h);
+    }
     unsafe fn refresh(&mut self, h: HWND) {
-        if self.pending.is_some() {
+        if let Some(pending) = &mut self.pending {
+            pending.queued = true;
+            if pending.timed_out {
+                self.unavailable(h, "장치 응답 지연 · 응답 후 다시 조회합니다.");
+            }
             self.health(h);
             return;
         }
         let (tx, rx) = mpsc::channel();
-        self.pending = Some(rx);
-        let hwnd = h as usize;
-        std::thread::spawn(move || {
-            let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-            let endpoint = if init.is_ok() {
-                let r = endpoint::inspect();
-                unsafe { CoUninitialize() };
-                r
-            } else {
-                Err("Core Audio 초기화 오류".into())
-            };
-            if tx
-                .send(Health {
-                    endpoint,
-                    battery: g321_control::read_battery(),
-                })
-                .is_ok()
-            {
-                unsafe {
-                    PostMessageW(hwnd as HWND, READY, 0, 0);
-                }
-            }
+        self.pending = Some(Pending {
+            rx,
+            started: Instant::now(),
+            stale: false,
+            queued: false,
+            timed_out: false,
         });
+        // The timer also drains a reply if READY gets lost during a modal loop.
+        SetTimer(h, POLL_READY, 250, None);
+        let hwnd = h as usize;
+        if std::thread::Builder::new()
+            .spawn(move || {
+                let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                let endpoint = if init.is_ok() {
+                    let r = endpoint::inspect();
+                    unsafe { CoUninitialize() };
+                    r
+                } else {
+                    Err("Core Audio 초기화 오류".into())
+                };
+                if tx
+                    .send(Health {
+                        endpoint,
+                        battery: g321_control::read_battery(),
+                    })
+                    .is_ok()
+                {
+                    unsafe {
+                        PostMessageW(hwnd as HWND, READY, 0, 0);
+                    }
+                }
+            })
+            .is_err()
+        {
+            self.pending = None;
+            KillTimer(h, POLL_READY);
+            self.unavailable(h, "조회 시작 실패");
+        }
     }
     unsafe fn health(&mut self, h: HWND) {
-        let Some(rx) = &self.pending else {
+        let Some(pending) = &mut self.pending else {
+            KillTimer(h, POLL_READY);
             return;
         };
-        let v = match rx.try_recv() {
-            Ok(v) => v,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.invalidate_device(h);
-                self.endpoint = Some(Err("조회 실패".into()));
-                text(h, 201, "배터리 조회 실패");
-                text(h, 203, "재생 장치 조회 실패 · 상태를 새로 고치세요.");
-                self.summary(h);
-                return;
+        let result = pending.rx.try_recv();
+        let expired = pending.expire(pending.started.elapsed());
+        if matches!(result, Err(mpsc::TryRecvError::Empty)) {
+            if expired {
+                self.unavailable(h, "조회 시간 초과");
             }
-        };
+            return;
+        }
+        let stale = pending.stale;
+        let queued = pending.queued;
         self.pending = None;
+        KillTimer(h, POLL_READY);
+        if expired {
+            self.unavailable(h, "조회 시간 초과");
+        }
+        if queued {
+            self.refresh(h);
+        }
+        if stale {
+            return;
+        }
+        let Ok(v) = result else {
+            self.unavailable(h, "조회 실패 · 상태를 새로 고치세요.");
+            return;
+        };
         text(h, 201, &v.battery.to_string());
         update_icon(h, tray::Battery::from(&v.battery));
-        let bound = v.endpoint.as_ref().is_ok_and(|e| e.bound);
-        enable(h, 225, bound);
+        enable(h, 225, v.endpoint.as_ref().is_ok_and(|e| e.writable()));
         text(
             h,
             203,
             &match &v.endpoint {
-                Ok(_) if bound => {
-                    "G321 APO 등록됨 · 실제 소리에 EQ가 적용됐는지는 확인할 수 없습니다.".into()
-                }
-                Ok(_) => "G321 재생 장치 · APO 미등록 · 이 PC에서만 편집할 수 있습니다.".into(),
+                Ok(ep) => ep.status().to_owned(),
                 Err(e) => format!("재생 장치: {e} · 이 PC에서 편집 가능"),
             },
         );
@@ -520,13 +627,14 @@ impl Editor {
         let Some(Ok(ep)) = &mut self.endpoint else {
             return Err("G321 재생 장치를 먼저 확인하세요.".into());
         };
-        if !ep.bound {
-            return Err("G321 출력에 APO가 등록되지 않았습니다.".into());
+        if !ep.writable() {
+            return Err(ep.status().into());
         }
-        if ep.saved.is_err()
+        let overwrite_invalid = ep.saved.is_err();
+        if overwrite_invalid
             && !confirm(
                 h,
-                "기존 G321 출력 설정을 읽지 못했습니다. 현재 편집값으로 덮어쓸까요?",
+                "기존 G321 출력 설정의 형식이 올바르지 않습니다. 현재 편집값으로 덮어쓸까요?",
             )
         {
             return Ok(());
@@ -535,13 +643,18 @@ impl Editor {
             return Err("장치 연결이 바뀌었습니다. 상태 확인 후 다시 저장하세요.".into());
         }
         // A pre-write snapshot must not overwrite the verified result.
-        self.pending = None;
-        if let Err(e) = endpoint::publish_to(&ep.id, &self.working) {
-            self.invalidate_device(h);
-            self.refresh(h);
-            return Err(e);
+        if let Some(pending) = &mut self.pending {
+            pending.stale = true;
+            pending.queued = true;
         }
-        ep.saved = Ok(Some(self.working.clone()));
+        match endpoint::publish_to(ep, &self.working, overwrite_invalid) {
+            Ok(updated) => *ep = updated,
+            Err(e) => {
+                self.invalidate_device(h);
+                self.refresh(h);
+                return Err(e);
+            }
+        }
         self.summary(h);
         text(
             h,
@@ -573,7 +686,8 @@ impl Editor {
             (213, CBN_SELCHANGE) => {
                 let has_gain = send(h, 213, CB_GETCURSEL, 0, 0) < 3;
                 if !has_gain && let Some(f) = self.working.bands.get(self.selected) {
-                    text(h, 215, &f.gain_db.to_string());
+                    let gain = dormant_gain(&read(h, 215), f.gain_db);
+                    text(h, 215, &gain.to_string());
                 }
                 enable(h, 215, has_gain);
                 self.preview(h);
@@ -617,13 +731,13 @@ impl Editor {
                 text(
                     h,
                     224,
-                    "필터를 편집했습니다. 설정을 유지하려면 이 PC에 저장하세요.",
+                    "필터를 편집했습니다. 저장된 설정은 바뀌지 않습니다.",
                 );
             }
             (217, LBN_SELCHANGE) => {
                 if let Some((portable, _)) = self.preset_key(h) {
                     enable(h, 218, true);
-                    enable(h, 220, !portable);
+                    enable(h, 220, !portable && !self.lib.read_only);
                 }
             }
             (218, 0) | (217, LBN_DBLCLK) => {
@@ -706,11 +820,7 @@ impl Editor {
                     let s = if json {
                         presets::load_json(&path)?
                     } else {
-                        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                        presets::import(
-                            std::str::from_utf8(&bytes)
-                                .map_err(|_| "UTF-8 텍스트가 필요합니다.")?,
-                        )?
+                        presets::load_autoeq(&path)?
                     };
                     let source = imported_name(&path, if json { "JSON" } else { "AutoEQ" });
                     if self.load(h, s, source, None)? {
@@ -721,7 +831,7 @@ impl Editor {
             (227, 0) => {
                 self.update_draft(h)?;
                 if let Some(path) = pick(h, true, true) {
-                    presets::save_json(&path, &self.working)?;
+                    self.lib.export(&path, &self.working)?;
                     self.scan_presets(h, false)?;
                     text(h, 224, "편집값을 새 JSON 파일로 내보냈습니다.");
                 }
@@ -833,9 +943,7 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: usize, l: isize) -> isize
         SetTimer(h, RETRY, 2500, None);
     }
     let Ok(mut editor) = (*state).try_borrow_mut() else {
-        if msg == READY {
-            SetTimer(h, POLL_READY, 100, None);
-        }
+        // The worker watchdog polls any deferred READY result.
         return 0;
     };
     if DEVICE_CHANGED.replace(false) {
@@ -858,7 +966,12 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: usize, l: isize) -> isize
                 text(h, 229, name);
             }
             editor.preset_list(h, selected);
-            if let Some(w) = editor.lib.warnings.first() {
+            if editor.lib.read_only {
+                for id in [208, 219, 220, 229] {
+                    enable(h, id, false);
+                }
+                text(h, 224, presets::RECOVERY_MESSAGE);
+            } else if let Some(w) = editor.lib.warnings.first() {
                 text(h, 224, &format!("일부 프리셋 제외: {w}"));
             }
             editor.render(h);
@@ -887,7 +1000,6 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: usize, l: isize) -> isize
             1
         }
         READY | WM_TIMER if msg == READY || w == POLL_READY => {
-            KillTimer(h, POLL_READY);
             editor.health(h);
             1
         }

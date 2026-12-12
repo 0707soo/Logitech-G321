@@ -2,6 +2,7 @@
 use std::{f64::consts::PI, fmt};
 
 pub const MAX_FILTERS: usize = 10;
+const MAX_CHANNELS: usize = 32;
 
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -57,7 +58,7 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Section {
     b: [f64; 3],
     a1: f64,
@@ -143,7 +144,8 @@ impl Section {
 
 pub struct Plan {
     rate: u32,
-    sections: Vec<Section>,
+    sections: [Section; MAX_FILTERS],
+    section_count: usize,
     preamp_db: f64,
 }
 impl Plan {
@@ -155,7 +157,8 @@ impl Plan {
         if bands.len() > MAX_FILTERS {
             return Err(Error("필터는 최대 10개입니다."));
         }
-        let mut sections = Vec::with_capacity(bands.len());
+        let mut sections = [Section::default(); MAX_FILTERS];
+        let mut section_count = 0;
         for &f in bands {
             if !(20.0..=20000.).contains(&f.hz)
                 || !(0.1..=10.).contains(&f.q)
@@ -167,12 +170,14 @@ impl Plan {
                 if f.hz >= rate as f64 / 2. {
                     return Err(Error("활성 필터 주파수가 Nyquist 이상입니다."));
                 }
-                sections.push(Section::design(f, rate)?);
+                sections[section_count] = Section::design(f, rate)?;
+                section_count += 1;
             }
         }
         let mut plan = Self {
             rate,
             sections,
+            section_count,
             preamp_db: 0.,
         };
         plan.preamp_db = match preamp {
@@ -183,13 +188,17 @@ impl Plan {
         Ok(plan)
     }
 
+    fn active(&self) -> &[Section] {
+        &self.sections[..self.section_count]
+    }
+
     fn filters_db(&self, w: f64) -> f64 {
         let (s, c) = w.sin_cos();
-        self.sections.iter().map(|f| f.db(c, s)).sum()
+        self.active().iter().map(|f| f.db(c, s)).sum()
     }
 
     fn auto_preamp(&self, bands: &[Filter]) -> f64 {
-        if self.sections.is_empty() {
+        if self.active().is_empty() {
             return 0.;
         }
         let mut peak = self.filters_db(0.).max(self.filters_db(PI));
@@ -228,30 +237,34 @@ impl Plan {
     }
 }
 
+/// Keep all callback data inline. The APO locks one allocation containing
+/// this value; adding heap-backed coefficients or delays would break that.
 pub struct Processor {
     plan: Plan,
-    states: Vec<Vec<[f64; 2]>>,
+    states: [[[f64; 2]; MAX_FILTERS]; MAX_CHANNELS],
+    channels: usize,
     gain: f64,
     bypass: bool,
 }
 impl Processor {
-    /// Allocate state once per channel on the control thread.
+    /// Prepare the channel state on the control thread.
     pub fn new(plan: Plan, channels: usize) -> Result<Self, Error> {
-        if !(1..=32).contains(&channels) {
+        if !(1..=MAX_CHANNELS).contains(&channels) {
             return Err(Error("채널 수는 1~32여야 합니다."));
         }
-        let states = vec![vec![[0.; 2]; plan.sections.len()]; channels];
+        let states = [[[0.; 2]; MAX_FILTERS]; MAX_CHANNELS];
         let gain = 10_f64.powf(plan.preamp_db / 20.);
         Ok(Self {
             plan,
             states,
+            channels,
             gain,
             bypass: false,
         })
     }
     pub fn set_bypass(&mut self, bypass: bool) {
         if bypass && !self.bypass {
-            for ch in &mut self.states {
+            for ch in &mut self.states[..self.channels] {
                 ch.fill([0.; 2]);
             }
         }
@@ -263,23 +276,36 @@ impl Processor {
 
     /// Processes whole interleaved frames in place. No allocation, locking or I/O.
     pub fn process(&mut self, samples: &mut [f32]) -> Result<(), Error> {
-        let channels = self.states.len();
+        let channels = self.channels;
         if !samples.len().is_multiple_of(channels) {
             return Err(Error("불완전한 오디오 프레임입니다."));
         }
         if self.bypass {
             return Ok(());
         }
+        let active = self.plan.active();
         for frame in samples.chunks_exact_mut(channels) {
             for (sample, state) in frame.iter_mut().zip(&mut self.states) {
+                // Never feed a nonfinite sample back into later frames. Reset
+                // just this channel, without disturbing any other channel.
+                if !sample.is_finite() {
+                    state.fill([0.; 2]);
+                    *sample = 0.;
+                    continue;
+                }
                 let mut x = f64::from(*sample) * self.gain;
-                for (s, z) in self.plan.sections.iter().zip(state) {
+                for (s, z) in active.iter().zip(state.iter_mut()) {
                     let y = s.b[0] * x + z[0];
                     z[0] = s.b[1] * x - s.a1 * y + z[1];
                     z[1] = s.b[2] * x - s.a2 * y;
                     x = y;
                 }
+                // An otherwise finite result may overflow at the PCM boundary.
                 *sample = x as f32;
+                if !sample.is_finite() {
+                    state.fill([0.; 2]);
+                    *sample = 0.;
+                }
             }
         }
         Ok(())

@@ -11,16 +11,19 @@ $folder = Join-Path $Directory ([DateTime]::UtcNow.ToString('yyyyMMddTHHmmssffff
 New-Item -ItemType Directory -Path $folder -ErrorAction Stop | Out-Null
 $key = $targets[0]
 $reg = Join-Path $folder 'endpoint.reg'
-& reg.exe export $key.Name $reg
+$regExe=Join-Path $env:SystemRoot 'System32/reg.exe'
+& $regExe export $key.Name $reg
 if ($LASTEXITCODE -ne 0) {throw 'Endpoint export failed.'}
 $acl = @($key) + @(Get-ChildItem -LiteralPath $key.PSPath -Recurse) | ForEach-Object {
     [ordered]@{key=$_.Name; sddl=(Get-Acl -LiteralPath $_.PSPath).Sddl}
 }
 $fx = Get-Item -LiteralPath ($key.PSPath+'\FxProperties') -ErrorAction SilentlyContinue
-[ordered]@{endpoint=$key.PSChildName; registry=$key.Name; sha256=(Get-FileHash $reg).Hash; acl=$acl; fxNames=@(if($fx){$fx.GetValueNames()})} |
+$snapshotHash=(Get-FileHash -LiteralPath $reg).Hash
+[ordered]@{endpoint=$key.PSChildName; registry=$key.Name; sha256=$snapshotHash; acl=$acl; fxNames=@(if($fx){$fx.GetValueNames()})} |
     ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $folder 'manifest.json')
 $second=Join-Path $folder 'verification.tmp'
-& reg.exe export $key.Name $second
-if ($LASTEXITCODE -ne 0 -or (Get-FileHash $second).Hash -ne (Get-FileHash $reg).Hash) {throw 'Snapshot changed during backup.'}
+& $regExe export $key.Name $second
+if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $second).Hash -ne $snapshotHash -or
+    (Get-FileHash -LiteralPath $reg).Hash -ne $snapshotHash) {throw 'Snapshot changed during backup.'}
 Remove-Item -LiteralPath $second
-Resolve-Path $folder
+Resolve-Path -LiteralPath $folder

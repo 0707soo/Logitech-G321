@@ -45,6 +45,11 @@ static unsigned long long cpu_ticks(bool thread) {
     return ticks(kernel) + ticks(user);
 }
 
+// Every case supplies a fresh target store; user PID 3 values never become fixtures.
+enum Variant : unsigned {
+    LegacyEq, LegacyBypass, StoredEq, StoredBypass, BrokenJson, WrongType, TenPeaks
+};
+
 static void benchmark(IAudioProcessingObjectRT* rt, unsigned frames, double rate,
                       std::vector<float>& in, std::vector<float>& out, unsigned variant) {
     using Clock=std::chrono::steady_clock;
@@ -58,7 +63,7 @@ static void benchmark(IAudioProcessingObjectRT* rt, unsigned frames, double rate
     constexpr unsigned batch=512;
     auto run=[&]{for(unsigned j=0;j<batch;j++) rt->APOProcess(1,&ip,1,&op);};
     run();
-    if(variant==0){
+    if(variant==LegacyEq){
         memory("locked_clarity");
         auto start=Clock::now();
         auto idle=cpu_ticks(false);
@@ -82,7 +87,7 @@ static void benchmark(IAudioProcessingObjectRT* rt, unsigned frames, double rate
     std::sort(batches.begin(),batches.end());
     const double budget_us=frames/rate*1e6;
     printf("bench %s calls=%zu frames=%u mean_us=%.4f p95_batch_us=%.4f wall_budget_pct=%.5f thread_cpu_budget_pct=%.5f\n",
-           variant==0?"clarity5":(variant==1?"bypass":"peak10"), calls,frames,total_us/calls,
+           variant==LegacyEq?"clarity5":(variant==LegacyBypass?"bypass":"peak10"), calls,frames,total_us/calls,
            batches[static_cast<size_t>(std::ceil(0.95*batches.size()))-1],100*total_us/calls/budget_us,100*cpu_us/calls/budget_us);
 }
 static void measure(IAudioProcessingObject* effect, IMMDevice* device, bool bypass, double expectedDb, bool perf, unsigned variant) {
@@ -129,7 +134,8 @@ static void measure(IAudioProcessingObject* effect, IMMDevice* device, bool bypa
         if(bypass && memcmp(in.data(),out.data(),in.size()*sizeof(float)))throw E_FAIL;
         if(block>=40)for(size_t i=0;i<in.size();i++){pin+=in[i]*in[i];pout+=out[i]*out[i];}
     }
-    if(perf && (variant<2 || variant==4)) benchmark(rt.Get(),frames,fmt.fFramesPerSecond,in,out,variant);
+    if(perf && (variant==LegacyEq || variant==LegacyBypass || variant==TenPeaks))
+        benchmark(rt.Get(),frames,fmt.fFramesPerSecond,in,out,variant);
     check(config->UnlockForProcess());
     double db=10*log10(pout/pin);
     printf("250 Hz / %.0f Hz / %lu channels / %s = %.3f dB\n",fmt.fFramesPerSecond,fmt.dwSamplesPerFrame,bypass?"bypass":"EQ",db);
@@ -166,14 +172,17 @@ int wmain(int argc,wchar_t**argv){
             check(device->OpenPropertyStore(STGM_READ,&endpoint));
             ComPtr<IMMEndpoint> endpointInfo; check(device.As(&endpointInfo));
             EDataFlow flow;check(endpointInfo->GetDataFlow(&flow));
-            for(unsigned variant=0;variant<(perf?5u:4u);variant++){
-                const bool bypass=(variant%2)!=0;
+            const unsigned variants=perf ? TenPeaks+1u : TenPeaks;
+            for(unsigned variant=0;variant<variants;variant++){
+                const bool bypass=variant==LegacyBypass || variant==StoredBypass ||
+                                  variant==BrokenJson || variant==WrongType;
                 ComPtr<IAudioProcessingObject> effect;
                 check(factory->CreateInstance(nullptr,IID_PPV_ARGS(&effect)));
                 ComPtr<IPropertyStore> props;
                 check(PSCreateMemoryPropertyStore(IID_PPV_ARGS(&props)));
                 PROPERTYKEY key={clsid,2}; PROPVARIANT value{};
-                check(InitPropVariantFromUInt32(variant==1,&value));
+                // PID 3 must win even when the legacy bypass disagrees.
+                check(InitPropVariantFromUInt32(variant==LegacyBypass || variant==StoredEq,&value));
                 check(props->SetValue(key,value));PropVariantClear(&value);
                 APOInitSystemEffects2 init{};
                 init.APOInit={sizeof(init),clsid};
@@ -182,7 +191,7 @@ int wmain(int argc,wchar_t**argv){
                 // Copy the real device identity into a private property store for
                 // GUI settings tests. The live device store stays read-only.
                 ComPtr<IPropertyStore> overlay;
-                if(variant>=2 && target){
+                if(target){
                     check(PSCreateMemoryPropertyStore(IID_PPV_ARGS(&overlay)));
                     const PROPERTYKEY ids[]={
                         {{0xb3f8fa53,0x0004,0x438e,{0x90,0x03,0x51,0xa4,0x6e,0x13,0x9b,0xfc}},2},
@@ -192,23 +201,33 @@ int wmain(int argc,wchar_t**argv){
                         PROPVARIANT v{};check(endpoint->GetValue(id,&v));
                         check(overlay->SetValue(id,v));PropVariantClear(&v);
                     }
-                    std::wstring json=LR"({"version":1,"bands":[],"preamp":{"Manual":-12.0},"bypass":)";
-                    json+=bypass?L"true}":L"false}";
-                    if(variant==4){
-                        json=LR"({"version":1,"bands":[)";
-                        for(int j=0;j<10;j++){
-                            if(j)json+=L",";
-                            json+=LR"({"kind":"Peak","enabled":true,"hz":250,"gain_db":-0.5,"q":1})";
+                    if(variant!=LegacyEq && variant!=LegacyBypass){
+                        std::wstring json=LR"({"version":1,"bands":[],"preamp":{"Manual":-12.0},"bypass":)";
+                        json+=bypass?L"true}":L"false}";
+                        if(variant==TenPeaks){
+                            json=LR"({"version":1,"bands":[)";
+                            for(int j=0;j<10;j++){
+                                if(j)json+=L",";
+                                json+=LR"({"kind":"Peak","enabled":true,"hz":250,"gain_db":-0.5,"q":1})";
+                            }
+                            json+=LR"(],"preamp":{"Manual":-1},"bypass":false})";
+                        }else if(variant==BrokenJson){
+                            json=L"{";
                         }
-                        json+=LR"(],"preamp":{"Manual":-1},"bypass":false})";
+                        PROPVARIANT v{};
+                        if(variant==WrongType)check(InitPropVariantFromUInt32(1,&v));
+                        else check(InitPropVariantFromString(json.c_str(),&v));
+                        PROPERTYKEY settingsKey={clsid,3};
+                        check(overlay->SetValue(settingsKey,v));PropVariantClear(&v);
                     }
-                    PROPVARIANT v{};check(InitPropVariantFromString(json.c_str(),&v));
-                    PROPERTYKEY settingsKey={clsid,3};
-                    check(overlay->SetValue(settingsKey,v));PropVariantClear(&v);
                     init.pAPOEndpointProperties=overlay.Get();
                 }
                 HRESULT hr=effect->Initialize(sizeof(init),reinterpret_cast<BYTE*>(&init));
-                if(target){check(hr);measure(effect.Get(),device.Get(),bypass,bypass?0.:(variant==2?-12.:(variant==4?-6.:-8.583)),perf,variant);}
+                if(target){
+                    check(hr);
+                    const double db=bypass ? 0. : (variant==StoredEq ? -12. : (variant==TenPeaks ? -6. : -8.583));
+                    measure(effect.Get(),device.Get(),bypass,db,perf,variant);
+                }
                 else if(SUCCEEDED(hr))throw E_UNEXPECTED;
             }
             if(target)matched++;else rejected[flow]++;

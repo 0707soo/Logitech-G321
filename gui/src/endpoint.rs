@@ -1,7 +1,7 @@
 use g321_settings::{ENDPOINT_KEY, SETTINGS_PID, Settings};
 use windows::{
     Win32::{
-        Foundation::{E_INVALIDARG, PROPERTYKEY},
+        Foundation::{E_ACCESSDENIED, E_INVALIDARG, PROPERTYKEY, STG_E_ACCESSDENIED},
         Media::Audio::*,
         System::{
             Com::{StructuredStorage::*, *},
@@ -22,13 +22,76 @@ const SETTINGS: PROPERTYKEY = PROPERTYKEY {
     pid: SETTINGS_PID,
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Access {
+    Unregistered,
+    ReadOnly,
+    Unavailable,
+    Writable,
+}
+
 #[derive(Clone, Debug)]
 pub struct Endpoint {
-    pub id: String,
-    pub bound: bool,
+    id: String,
+    access: Access,
+    // Keep even malformed JSON verbatim. Confirmation must only apply to the
+    // exact value that was inspected, never to a later unrelated read error.
+    snapshot: Option<String>,
     // None means no stored JSON. An unreadable setting is not a default, and
     // a successful read says nothing about what the audio engine has loaded.
     pub saved: std::result::Result<Option<Settings>, String>,
+}
+
+impl Endpoint {
+    pub fn writable(&self) -> bool {
+        self.access == Access::Writable
+    }
+
+    pub fn status(&self) -> &'static str {
+        match self.access {
+            Access::Unregistered => "G321 재생 장치 · APO 미등록 · 이 PC에서만 편집할 수 있습니다.",
+            Access::ReadOnly => {
+                "G321 APO 등록됨 · 읽기 전용 · 출력 저장에는 관리자 권한이 필요합니다."
+            }
+            Access::Unavailable => "G321 APO 등록됨 · 출력 설정 또는 쓰기 권한 확인 불가",
+            Access::Writable => {
+                "G321 APO 등록됨 · 실제 소리에 EQ가 적용됐는지는 확인할 수 없습니다."
+            }
+        }
+    }
+
+    fn compare_snapshot(
+        &self,
+        latest: Option<&str>,
+        confirmed: bool,
+    ) -> std::result::Result<(), String> {
+        if !self.writable() {
+            return Err(self.status().into());
+        }
+        if self.snapshot.as_deref() != latest {
+            return Err("기존 출력 설정이 변경되었습니다. 값을 다시 확인한 뒤 저장하세요.".into());
+        }
+        if self.saved.is_err() && !confirmed {
+            return Err("형식이 잘못된 기존 출력 설정을 덮어쓰려면 확인이 필요합니다.".into());
+        }
+        Ok(())
+    }
+}
+
+fn access_error(e: &Error) -> Access {
+    match e.code() {
+        E_ACCESSDENIED | STG_E_ACCESSDENIED => Access::ReadOnly,
+        _ => Access::Unavailable,
+    }
+}
+
+// Opening and releasing a store without SetValue/Commit does not write settings.
+// Probe only a registered endpoint and do not infer access from user/group names.
+fn probe_access(device: &IMMDevice) -> Access {
+    match unsafe { device.OpenPropertyStore(STGM_READWRITE) } {
+        Ok(_) => Access::Writable,
+        Err(e) => access_error(&e),
+    }
 }
 
 fn string(store: &IPropertyStore, key: &PROPERTYKEY) -> Result<Option<String>> {
@@ -51,9 +114,7 @@ fn string(store: &IPropertyStore, key: &PROPERTYKEY) -> Result<Option<String>> {
 }
 
 fn decode_saved(text: Option<&str>) -> std::result::Result<Option<Settings>, String> {
-    text.filter(|s| !s.is_empty())
-        .map(Settings::decode)
-        .transpose()
+    text.map(Settings::decode).transpose()
 }
 
 fn g321_parent(parent: &str) -> bool {
@@ -133,10 +194,32 @@ fn active_output() -> std::result::Result<(IMMDevice, Endpoint), String> {
             CoTaskMemFree(Some(raw.0.cast()));
             let id = id.map_err(|e| e.to_string())?;
             let bound = registry_binding(render_guid(&id)?)?;
-            let saved = string(&store, &SETTINGS)
-                .map_err(|e| e.to_string())
-                .and_then(|s| decode_saved(s.as_deref()));
-            found = Some((d, Endpoint { id, bound, saved }));
+            let raw = string(&store, &SETTINGS);
+            drop(store);
+            let access = if !bound {
+                Access::Unregistered
+            } else if raw.is_err() {
+                // A failed read cannot be compared later, even after confirmation.
+                Access::Unavailable
+            } else {
+                probe_access(&d)
+            };
+            let (snapshot, saved) = match raw {
+                Ok(text) => {
+                    let decoded = decode_saved(text.as_deref());
+                    (text, decoded)
+                }
+                Err(e) => (None, Err(e.to_string())),
+            };
+            found = Some((
+                d,
+                Endpoint {
+                    id,
+                    access,
+                    snapshot,
+                    saved,
+                },
+            ));
         }
         found.ok_or_else(|| "활성 G321 재생 장치 없음".into())
     }
@@ -146,23 +229,31 @@ pub fn inspect() -> std::result::Result<Endpoint, String> {
     active_output().map(|(_, endpoint)| endpoint)
 }
 
-fn check_target(expected_id: &str, target: &Endpoint) -> std::result::Result<(), String> {
-    if target.id != expected_id {
+fn check_target(
+    expected: &Endpoint,
+    target: &Endpoint,
+    confirmed: bool,
+) -> std::result::Result<(), String> {
+    if target.id != expected.id {
         return Err("재생 장치가 변경되었습니다. 상태를 새로 고친 후 다시 시도하세요.".into());
     }
-    if !target.bound {
-        return Err("G321 출력에 Windows 오디오 효과(APO)가 등록되지 않았습니다.".into());
+    if !target.writable() {
+        return Err(target.status().into());
     }
-    Ok(())
+    expected.compare_snapshot(target.snapshot.as_deref(), confirmed)
 }
 
-pub fn publish_to(expected_id: &str, settings: &Settings) -> std::result::Result<(), String> {
+pub fn publish_to(
+    expected: &Endpoint,
+    settings: &Settings,
+    confirmed: bool,
+) -> std::result::Result<Endpoint, String> {
     settings.validate()?;
     let text = serde_json::to_string(settings).map_err(|e| e.to_string())?;
     // Reject anything the APO would not be able to reload.
-    Settings::decode(&text)?;
-    let (device, target) = active_output()?;
-    check_target(expected_id, &target)?;
+    let decoded = Settings::decode(&text)?;
+    let (device, mut target) = active_output()?;
+    check_target(expected, &target, confirmed)?;
     unsafe {
         let store = device
             .OpenPropertyStore(STGM_READWRITE)
@@ -175,6 +266,11 @@ pub fn publish_to(expected_id: &str, settings: &Settings) -> std::result::Result
                 "G321 출력 상태가 변경되었습니다. 상태를 새로 고친 후 다시 시도하세요.".into(),
             );
         }
+        // Check again on the very store that will be written. A lost permission
+        // or failed read is not equivalent to an absent setting.
+        let latest = string(&store, &SETTINGS)
+            .map_err(|e| format!("기존 출력 설정을 다시 읽지 못해 저장하지 않았습니다. ({e})"))?;
+        expected.compare_snapshot(latest.as_deref(), confirmed)?;
         let mut data = super::wide(&text);
         // SetValue copies the borrowed string; it remains live through the call.
         let mut v = PROPVARIANT::default();
@@ -193,7 +289,9 @@ pub fn publish_to(expected_id: &str, settings: &Settings) -> std::result::Result
         if read.as_deref() != Some(&text) {
             return Err("저장 후 다시 읽은 출력 설정이 일치하지 않습니다.".into());
         }
-        Ok(())
+        target.snapshot = read;
+        target.saved = Ok(Some(decoded));
+        Ok(target)
     }
 }
 
@@ -224,7 +322,7 @@ mod tests {
     #[test]
     fn unknown_saved_config_is_not_treated_as_a_default() {
         assert!(decode_saved(None).unwrap().is_none());
-        assert!(decode_saved(Some("")).unwrap().is_none());
+        assert!(decode_saved(Some("")).is_err());
         assert!(decode_saved(Some("{}")).is_err());
         let settings = Settings {
             bypass: true,
@@ -234,16 +332,51 @@ mod tests {
         assert!(decode_saved(Some(&text)).unwrap().unwrap().bypass);
     }
 
-    #[test]
-    fn stale_or_unregistered_target_cannot_be_selected_by_save() {
-        let mut target = Endpoint {
+    fn snapshot(text: Option<&str>) -> Endpoint {
+        Endpoint {
             id: "device-a".into(),
-            bound: false,
-            saved: Ok(None),
-        };
-        assert!(check_target("device-a", &target).is_err());
-        target.bound = true;
-        assert!(check_target("device-b", &target).is_err());
-        assert!(check_target("device-a", &target).is_ok());
+            access: Access::Writable,
+            snapshot: text.map(str::to_string),
+            saved: decode_saved(text),
+        }
+    }
+
+    #[test]
+    fn write_requires_the_same_registered_and_writable_device() {
+        let expected = snapshot(None);
+        let mut target = expected.clone();
+        assert!(check_target(&expected, &target, false).is_ok());
+        target.id = "device-b".into();
+        assert!(check_target(&expected, &target, true).is_err());
+        for access in [Access::Unregistered, Access::ReadOnly, Access::Unavailable] {
+            let target = Endpoint {
+                access,
+                ..expected.clone()
+            };
+            assert!(!target.writable());
+            assert!(check_target(&expected, &target, true).is_err());
+            assert!(check_target(&target, &expected, true).is_err());
+        }
+        assert_eq!(access_error(&E_ACCESSDENIED.into()), Access::ReadOnly);
+        assert_eq!(access_error(&STG_E_ACCESSDENIED.into()), Access::ReadOnly);
+        assert_eq!(access_error(&E_INVALIDARG.into()), Access::Unavailable);
+    }
+
+    #[test]
+    fn confirmation_applies_only_to_the_exact_snapshot() {
+        let malformed = snapshot(Some("invalid"));
+        assert!(check_target(&malformed, &malformed, false).is_err());
+        assert!(check_target(&malformed, &malformed, true).is_ok());
+        for changed in [snapshot(None), snapshot(Some("")), snapshot(Some("broken"))] {
+            assert!(check_target(&malformed, &changed, true).is_err());
+        }
+        let old = serde_json::to_string(&Settings::default()).unwrap();
+        let new = serde_json::to_string(&Settings {
+            bypass: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(check_target(&snapshot(Some(&old)), &snapshot(Some(&new)), false).is_err());
+        assert!(snapshot(None).compare_snapshot(Some(&old), false).is_err());
     }
 }

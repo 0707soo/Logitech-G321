@@ -7,14 +7,19 @@ use std::{
     cell::UnsafeCell,
     ffi::c_void,
     mem::size_of,
-    ptr, slice,
+    ptr::{self, NonNull},
+    slice,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use windows::{
     Win32::{
         Foundation::*,
         Media::{Audio::Apo::*, Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT},
-        System::Com::{StructuredStorage::*, *},
+        System::{
+            Com::{StructuredStorage::*, *},
+            Memory::*,
+            Variant::{VT_EMPTY, VT_LPWSTR, VT_UI4},
+        },
         UI::Shell::PropertiesSystem::IPropertyStore,
     },
     core::*,
@@ -38,11 +43,55 @@ fn property(store: &IPropertyStore, key: &PROPERTYKEY) -> Result<String> {
     unsafe {
         let mut value = store.GetValue(key)?;
         let string = PropVariantToStringAlloc(&value);
-        PropVariantClear(&mut value)?;
+        let cleared = PropVariantClear(&mut value);
         let raw = string?;
         let result = raw.to_string();
         CoTaskMemFree(Some(raw.0.cast()));
+        cleared?;
         Ok(result?)
+    }
+}
+
+// Keep absence (VT_EMPTY) separate from malformed values and failed reads.
+// The endpoint writer stores PID 3 as VT_LPWSTR, never a converted variant.
+fn saved_json(store: &IPropertyStore) -> Result<Option<String>> {
+    unsafe {
+        let mut value = store.GetValue(&PROPERTYKEY {
+            fmtid: CLSID,
+            pid: SETTINGS_PID,
+        })?;
+        let inner = &*value.Anonymous.Anonymous;
+        let result = match inner.vt {
+            VT_EMPTY => Ok(None),
+            VT_LPWSTR if !inner.Anonymous.pwszVal.is_null() => inner
+                .Anonymous
+                .pwszVal
+                .to_string()
+                .map(Some)
+                .map_err(Into::into),
+            _ => Err(E_INVALIDARG.into()),
+        };
+        PropVariantClear(&mut value)?;
+        result
+    }
+}
+
+fn legacy_bypass(store: Option<&IPropertyStore>) -> bool {
+    let Some(store) = store else { return false };
+    unsafe {
+        let Ok(mut value) = store.GetValue(&BYPASS) else {
+            return true;
+        };
+        let inner = &*value.Anonymous.Anonymous;
+        let bypass = match inner.vt {
+            VT_EMPTY => false,
+            VT_UI4 => inner.Anonymous.ulVal != 0,
+            VT_LPWSTR if !inner.Anonymous.pwszVal.is_null() => {
+                !matches!(inner.Anonymous.pwszVal.to_string().as_deref(), Ok("0"))
+            }
+            _ => true,
+        };
+        PropVariantClear(&mut value).is_err() || bypass
     }
 }
 
@@ -92,22 +141,68 @@ struct Stream {
     channels: u32,
     max_frames: u32,
 }
+// All DSP coefficients and delay lines live inside Stream. A dedicated page
+// allocation avoids locking (and later unlocking) unrelated heap objects.
+// This covers DSP data, not the host buffers, COM wrapper or code pages.
+const _: () = assert!(!std::mem::needs_drop::<Stream>());
+struct LockedStream(NonNull<Stream>);
+
+impl LockedStream {
+    fn new(stream: Stream) -> Result<Self> {
+        let bytes = size_of::<Stream>();
+        unsafe {
+            // VirtualAlloc gives page-aligned storage; Stream uses only
+            // naturally aligned scalars and fixed-size arrays.
+            let region = VirtualAlloc(None, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            let ptr = NonNull::new(region.cast::<Stream>()).ok_or(E_OUTOFMEMORY)?;
+            if let Err(e) = VirtualLock(region, bytes) {
+                let _ = VirtualFree(region, 0, MEM_RELEASE);
+                return Err(e);
+            }
+            ptr.as_ptr().write(stream);
+            Ok(Self(ptr))
+        }
+    }
+
+    fn get_mut(&mut self) -> &mut Stream {
+        // The slot guard serializes all readers/writers and release.
+        unsafe { self.0.as_mut() }
+    }
+}
+
+impl Drop for LockedStream {
+    fn drop(&mut self) {
+        unsafe {
+            let region = self.0.as_ptr().cast();
+            ptr::drop_in_place(self.0.as_ptr());
+            let _ = VirtualUnlock(region, size_of::<Stream>());
+            let _ = VirtualFree(region, 0, MEM_RELEASE);
+        }
+    }
+}
+
 #[derive(Default)]
 struct StreamSlot {
     busy: AtomicBool,
-    value: UnsafeCell<Option<Stream>>,
+    value: UnsafeCell<Option<LockedStream>>,
 }
 // A successful acquire grants exclusive access until the release store.
 // The callback never waits if a host violates the lock/unlock sequencing.
 unsafe impl Sync for StreamSlot {}
 impl StreamSlot {
-    fn access<T>(&self, f: impl FnOnce(&mut Option<Stream>) -> Result<T>) -> Result<T> {
+    fn access<T>(&self, f: impl FnOnce(&mut Option<LockedStream>) -> Result<T>) -> Result<T> {
+        self.try_access(f)
+            .unwrap_or_else(|| Err(APOERR_APO_LOCKED.into()))
+    }
+    // The audio thread must not convert HRESULT into windows::core::Error:
+    // that conversion can query COM error information even on contention.
+    fn try_access<T>(&self, f: impl FnOnce(&mut Option<LockedStream>) -> T) -> Option<T> {
         if self
             .busy
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            return Err(APOERR_APO_LOCKED.into());
+            return None;
         }
         struct Guard<'a>(&'a AtomicBool);
         impl Drop for Guard<'_> {
@@ -116,7 +211,7 @@ impl StreamSlot {
             }
         }
         let _guard = Guard(&self.busy);
-        f(unsafe { &mut *self.value.get() })
+        Some(f(unsafe { &mut *self.value.get() }))
     }
 }
 #[implement(
@@ -127,17 +222,18 @@ impl StreamSlot {
 )]
 #[derive(Default)]
 struct Effect {
-    _module: ModuleRef,
     initialized: AtomicBool,
     bypass: AtomicBool,
     settings: OnceLock<Settings>,
     stream: StreamSlot,
+    // Last field: keep the module alive until the locked stream is released.
+    _module: ModuleRef,
 }
 impl IAudioSystemEffects_Impl for Effect_Impl {}
 impl IAudioProcessingObject_Impl for Effect_Impl {
     fn Reset(&self) -> Result<()> {
         self.stream.access(|slot| {
-            if let Some(stream) = slot.as_mut() {
+            if let Some(stream) = slot.as_mut().map(LockedStream::get_mut) {
                 stream.dsp.set_bypass(true);
                 stream.dsp.set_bypass(self.bypass.load(Ordering::Relaxed));
             }
@@ -199,26 +295,10 @@ impl IAudioProcessingObject_Impl for Effect_Impl {
         if !target(store)? {
             return Err(E_ACCESSDENIED.into());
         }
-        let text = property(
-            store,
-            &PROPERTYKEY {
-                fmtid: CLSID,
-                pid: SETTINGS_PID,
-            },
-        )
-        .unwrap_or_default();
-        let settings = if text.is_empty() {
-            Settings {
-                bypass: init
-                    .pAPOSystemEffectsProperties
-                    .as_ref()
-                    .and_then(|s| property(s, &BYPASS).ok())
-                    .is_some_and(|s| s == "1"),
-                ..Default::default()
-            }
-        } else {
-            Settings::decode(&text).map_err(|_| E_INVALIDARG)?
-        };
+        let raw = saved_json(store);
+        let settings = Settings::for_endpoint(raw.as_ref().map(|s| s.as_deref()), || {
+            legacy_bypass(init.pAPOSystemEffectsProperties.as_ref())
+        });
         let bypass = settings.bypass;
         self.settings
             .set(settings)
@@ -243,9 +323,9 @@ impl IAudioProcessingObject_Impl for Effect_Impl {
     }
     fn GetInputChannelCount(&self) -> Result<u32> {
         self.stream.access(|slot| {
-            slot.as_ref()
-                .map(|s| s.channels)
-                .ok_or(APOERR_NOT_INITIALIZED.into())
+            slot.as_mut()
+                .map(|s| s.get_mut().channels)
+                .ok_or_else(|| APOERR_NOT_INITIALIZED.into())
         })
     }
 }
@@ -289,11 +369,11 @@ impl IAudioProcessingObjectConfiguration_Impl for Effect_Impl {
             let mut dsp = Processor::new(plan, f.dwSamplesPerFrame as usize)
                 .map_err(|_| APOERR_INVALID_CONNECTION_FORMAT)?;
             dsp.set_bypass(self.bypass.load(Ordering::Relaxed));
-            *slot = Some(Stream {
+            *slot = Some(LockedStream::new(Stream {
                 dsp,
                 channels: f.dwSamplesPerFrame,
                 max_frames: input.u32MaxFrameCount,
-            });
+            })?);
             Ok(())
         })
     }
@@ -325,21 +405,21 @@ impl IAudioProcessingObjectRT_Impl for Effect_Impl {
             };
             out.u32BufferFlags = BUFFER_INVALID;
             out.u32ValidFrameCount = 0;
-            let _ = self.stream.access(|state| {
-                let Some(s) = state.as_mut() else {
-                    return Ok(());
+            let _ = self.stream.try_access(|state| {
+                let Some(s) = state.as_mut().map(LockedStream::get_mut) else {
+                    return;
                 };
                 if input.u32ValidFrameCount > s.max_frames
                     || ![BUFFER_VALID, BUFFER_SILENT].contains(&input.u32BufferFlags)
                 {
-                    return Ok(());
+                    return;
                 }
                 let count = input.u32ValidFrameCount as usize * s.channels as usize;
                 if count > 0 {
                     if out.pBuffer == 0
                         || (input.u32BufferFlags == BUFFER_VALID && input.pBuffer == 0)
                     {
-                        return Ok(());
+                        return;
                     }
                     let dst = out.pBuffer as *mut f32;
                     if input.u32BufferFlags == BUFFER_SILENT {
@@ -349,7 +429,7 @@ impl IAudioProcessingObjectRT_Impl for Effect_Impl {
                     }
                     let samples = slice::from_raw_parts_mut(dst, count);
                     if s.dsp.process(samples).is_err() {
-                        return Ok(());
+                        return;
                     }
                     out.u32BufferFlags = if input.u32BufferFlags == BUFFER_SILENT
                         && samples.iter().all(|v| *v == 0.)
@@ -362,7 +442,6 @@ impl IAudioProcessingObjectRT_Impl for Effect_Impl {
                     out.u32BufferFlags = input.u32BufferFlags;
                 }
                 out.u32ValidFrameCount = input.u32ValidFrameCount;
-                Ok(())
             });
         }
     }
@@ -452,5 +531,50 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
         S_OK
     } else {
         S_FALSE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn realtime_contended_slot_returns_immediately() {
+        let slot = StreamSlot::default();
+        assert_eq!(
+            slot.try_access(|_| slot.try_access(|_| panic!("reentered"))),
+            Some(None::<()>)
+        );
+        assert_eq!(slot.try_access(|s| s.is_none()), Some(true));
+    }
+
+    #[test]
+    fn locked_dsp_can_be_released_and_recreated_without_an_endpoint() {
+        let slot = StreamSlot::default();
+        for _ in 0..2 {
+            let dsp = Processor::new(Settings::default().plan(48000).unwrap(), 2).unwrap();
+            let stream = LockedStream::new(Stream {
+                dsp,
+                channels: 2,
+                max_frames: 1,
+            })
+            .unwrap();
+            slot.access(|s| {
+                *s = Some(stream);
+                Ok(())
+            })
+            .unwrap();
+            let mut frame = [0.5, 0.];
+            slot.try_access(|s| s.as_mut().unwrap().get_mut().dsp.process(&mut frame))
+                .unwrap()
+                .unwrap();
+            assert!(frame[0].is_finite() && frame[0] != 0.);
+            assert_eq!(frame[1], 0.);
+            slot.access(|s| {
+                *s = None;
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 }
