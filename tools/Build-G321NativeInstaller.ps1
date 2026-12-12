@@ -1,0 +1,66 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$AppZip,
+    [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$AppZipSha256,
+    [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{40}(-local)?$')][string]$InstallerSource,
+    [Parameter(Mandatory)][string]$Output
+)
+# Developer build tool only. The generated setup EXE never invokes PowerShell.
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+$source=Join-Path (Split-Path $PSScriptRoot -Parent) 'package/native'
+$compiler=Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+if(!(Test-Path -LiteralPath $compiler -PathType Leaf)){throw 'The Windows x64 .NET Framework compiler is not available.'}
+$inputZip=(Resolve-Path -LiteralPath $AppZip).ProviderPath
+if((Get-FileHash -LiteralPath $inputZip -Algorithm SHA256).Hash -ne $AppZipSha256){throw 'Verified application ZIP SHA-256 differs.'}
+$fullOutput=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
+if(Test-Path -LiteralPath $fullOutput){throw 'Output already exists.'}
+$null=New-Item -ItemType Directory -Force -Path (Split-Path -Parent $fullOutput)
+$stage=(New-Item -ItemType Directory -Path (Join-Path $env:TEMP ('g321-native-build-'+[guid]::NewGuid().ToString('N')))).FullName
+Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
+try{
+    $payload=Join-Path $stage 'payload.zip'
+    $allowed=@('g321-control-gui.exe','g321-control.exe','g321_apo.dll','THIRD-PARTY-NOTICES.txt','BUILD-INFO.txt',
+        'preset/Default.json','preset/Presence + Treble.json','preset/Bass Boost.json','preset/Talking.json','preset/Gaming.json','preset/SOURCES.md')
+    $raw=[IO.Compression.ZipFile]::OpenRead($inputZip)
+    try{
+        $all=@{}
+        foreach($entry in $raw.Entries){
+            $name=$entry.FullName.Replace('\','/')
+            if($name -cnotin $allowed){continue}
+            if($all.ContainsKey($name) -or $entry.Length -le 0 -or $entry.Length -gt 12582912){throw "Invalid input: $name"}
+            $stream=$entry.Open()
+            $memory=[IO.MemoryStream]::new()
+            try{$stream.CopyTo($memory); $all[$name]=$memory.ToArray()}finally{$stream.Dispose();$memory.Dispose()}
+        }
+    }finally{$raw.Dispose()}
+    if($all.Count -ne $allowed.Count){throw 'An application payload file is missing.'}
+    $baseInfo=[Text.Encoding]::ASCII.GetString([byte[]]$all['BUILD-INFO.txt']).Trim()
+    $all['BUILD-INFO.txt']=[Text.Encoding]::ASCII.GetBytes($baseInfo+[char]10+'Native installer source: '+$InstallerSource+[char]10)
+    $hash=[Security.Cryptography.SHA256]::Create()
+    try{
+        $manifest=foreach($name in ($allowed | Sort-Object -CaseSensitive)){
+            ([BitConverter]::ToString($hash.ComputeHash([byte[]]$all[$name])).Replace('-','').ToLowerInvariant()+'  '+$name)
+        }
+    }finally{$hash.Dispose()}
+    $all['SHA256SUMS.txt']=[Text.Encoding]::ASCII.GetBytes(($manifest -join [char]10)+[char]10)
+    $outputZip=[IO.Compression.ZipFile]::Open($payload,[IO.Compression.ZipArchiveMode]::Create)
+    try{
+        foreach($name in ($all.Keys | Sort-Object -CaseSensitive)){
+            $member=$outputZip.CreateEntry($name,[IO.Compression.CompressionLevel]::Optimal)
+            $stream=$member.Open()
+            [byte[]]$bytes=$all[$name]
+            try{$stream.Write($bytes,0,$bytes.Length)}finally{$stream.Dispose()}
+        }
+    }finally{$outputZip.Dispose()}
+    $stageExe=Join-Path $stage 'G321-Control-Setup.exe'
+    $sources=@('Program.cs','DirectRegistry.cs','DirectFiles.cs') | ForEach-Object {Join-Path $source $_}
+    & $compiler /nologo /target:exe /langversion:5 /platform:x64 /optimize+ /warn:4 /warnaserror+ /codepage:65001 /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll "/win32manifest:$(Join-Path $source 'Setup.manifest')" "/resource:$payload,G321.Setup.Payload.zip" "/out:$stageExe" @sources
+    if($LASTEXITCODE -ne 0){throw 'Installer compilation failed.'}
+    & $stageExe --verify
+    if($LASTEXITCODE -ne 0){throw 'Built installer verification failed.'}
+    & $stageExe --self-test
+    if($LASTEXITCODE -ne 0){throw 'Built installer self-test failed.'}
+    [IO.File]::Copy($stageExe,$fullOutput,$false)
+    Get-FileHash -LiteralPath $fullOutput -Algorithm SHA256
+}finally{Remove-Item -LiteralPath $stage -Recurse -Force}
