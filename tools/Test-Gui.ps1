@@ -215,6 +215,11 @@ try{
         default {Assert ($disconnected -or $unregistered) "Expected disconnected or unregistered G321, got $status"}
     }
     Assert (![G321Dialog]::IsWindowEnabled((Control 225))) 'Publish enabled without APO'
+    Assert ((Label 225) -eq '실시간 적용 시작') 'Unbound editor does not explain how to start live EQ'
+    Assert ([G321Dialog]::IsWindowVisible((Control 229)) -and [G321Dialog]::IsWindowEnabled((Control 229))) 'Preset name field is inaccessible in the main window'
+    Assert ((Label 219) -eq '프리셋 저장' -and [G321Dialog]::IsWindowEnabled((Control 219))) 'Named preset action is not clear or available'
+    Assert ([G321Dialog]::IsWindowVisible((Control 226)) -and [G321Dialog]::IsWindowVisible((Control 227))) 'Preset import/export is hidden'
+    [void](Capture-Graph 'workspace-default')
     Assert ((Count-Bands) -eq 0 -and (Label 231) -like '*Default*') 'First run not neutral'
     foreach($removed in @(218,222,223)){
         Assert ([G321Dialog]::GetDlgItem($h,$removed) -eq [intptr]0) "Redundant preset button $removed"

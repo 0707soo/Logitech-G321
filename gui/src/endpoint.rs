@@ -80,6 +80,41 @@ impl Endpoint {
             && self.effect == other.effect
     }
 
+    // Both processes independently construct this exact, length-delimited
+    // binding before authentication. No ID, path or previous JSON crosses IPC.
+    pub(super) fn binding(&self) -> Checked<Vec<u8>> {
+        if !self.registered()
+            || !valid_render(&self.id)
+            || !g321_parent(&self.parent)
+            || self.saved.is_err()
+            || self.parent.len() > 256
+        {
+            return Err("현재 G321 장치 또는 저장값을 확인할 수 없습니다.".into());
+        }
+        let mut pin = Vec::new();
+        for s in [
+            &self.id.to_ascii_uppercase(),
+            &self.parent.to_ascii_uppercase(),
+            self.effect.ok_or("G321 효과 미등록")?.tag(),
+            self.snapshot.as_deref().unwrap_or_default(),
+        ] {
+            pin.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            pin.extend_from_slice(s.as_bytes());
+        }
+        Ok(pin)
+    }
+
+    // An ACK is sent only after publish_to verifies an exact JSON readback.
+    // Re-create those bytes locally without adopting the helper's privileges.
+    pub(super) fn acknowledged(&self, settings: &Settings) -> Checked<Self> {
+        let text = serde_json::to_string(settings).map_err(|e| e.to_string())?;
+        Ok(Self {
+            saved: Ok(Some(Settings::decode(&text)?)),
+            snapshot: Some(text),
+            ..self.clone()
+        })
+    }
+
     pub fn registered(&self) -> bool {
         self.effect.is_some() && matches!(self.access, Access::ReadOnly | Access::Writable)
     }
@@ -563,18 +598,15 @@ fn check_target(
     expected.compare_snapshot(target.snapshot.as_deref(), confirmed)
 }
 
-fn publish_to(
+pub(super) fn publish_to(
     target_session: &Target,
     expected: &Endpoint,
     settings: &Settings,
     confirmed: bool,
-    cancelled: &AtomicBool,
+    cancelled: impl Fn() -> bool,
 ) -> std::result::Result<Endpoint, String> {
     let check_session = || -> Checked<()> {
-        if output_session::testing()
-            || !target_session.matches(expected)
-            || cancelled.load(Ordering::Acquire)
-        {
+        if output_session::testing() || !target_session.matches(expected) || cancelled() {
             return Err("출력 모드의 대상 장치 또는 상태가 바뀌었습니다.".into());
         }
         Ok(())
@@ -608,9 +640,7 @@ fn publish_to(
             drop(store);
             check_session()?;
             if windows_sys::Win32::UI::Shell::IsUserAnAdmin() == 0 {
-                return Err(
-                    "관리자 승인을 받은 출력 창에서만 EQ 설정을 저장할 수 있습니다.".into(),
-                );
+                return Err("관리자 승인을 받은 후에만 G321 EQ 설정을 저장할 수 있습니다.".into());
             }
             let key = DirectKey::open(true)
                 .map_err(|rc| format!("G321 EQ 설정을 쓰기용으로 열 수 없습니다. ({rc})"))?;
@@ -674,7 +704,9 @@ impl PendingWrite {
             .spawn(move || {
                 let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
                 let result = if init.is_ok() {
-                    let write = publish_to(&session, &expected, &settings, confirmed, &stop);
+                    let write = publish_to(&session, &expected, &settings, confirmed, || {
+                        stop.load(Ordering::Acquire)
+                    });
                     unsafe { CoUninitialize() };
                     write
                 } else {
@@ -971,6 +1003,26 @@ mod tests {
             snapshot: text.map(str::to_string),
             saved: decode_saved(text),
         }
+    }
+
+    #[test]
+    fn session_pins_previous_contents_and_preserves_editor_permissions() -> Checked<()> {
+        let mut ep = snapshot(None);
+        assert!(ep.binding().is_err());
+        ep.id = "{0.0.0.00000000}.{de651fe1-cbaa-4e95-ab97-1132a464b491}".into();
+        ep.parent = r"{1}.USB\VID_046D&PID_0B39&MI_00\fixture".into();
+        let pin = ep.binding()?;
+        ep.access = Access::ReadOnly;
+        assert_eq!(ep.binding()?, pin);
+        let saved = ep.acknowledged(&Settings::default())?;
+        assert_ne!(saved.binding()?, pin);
+        assert!(!saved.writable());
+        assert!(saved.same_output(&ep));
+        ep.parent.push('2');
+        assert_ne!(ep.binding()?, pin);
+        ep.saved = Err("malformed".into());
+        assert!(ep.binding().is_err());
+        Ok(())
     }
 
     #[test]

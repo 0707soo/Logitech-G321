@@ -4,6 +4,7 @@
 mod device_notice;
 mod endpoint;
 mod graph;
+mod live_bridge;
 mod output_session;
 mod presets;
 mod tray;
@@ -148,6 +149,162 @@ fn imported_name(path: &Path, kind: &str) -> String {
     format!("{kind} / {stem}")
 }
 
+fn valid_preset_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control)
+}
+
+// A filename is only a suggestion for the editable name, never a save target.
+fn suggested_name(path: &Path, typed: &str) -> String {
+    if !typed.trim().is_empty() {
+        return typed.to_owned();
+    }
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| valid_preset_name(s))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+const EDIT_DELAY: Duration = Duration::from_millis(250);
+
+// Owned by one opt-in session. A new connection never inherits its intents.
+// Only explicit UI changes offer work. A timer can drain, never create, work.
+#[derive(Default)]
+struct LiveQueue {
+    ready: bool,
+    sending: Option<Settings>,
+    next: Option<(Instant, Settings)>,
+}
+
+impl LiveQueue {
+    fn offer(&mut self, at: Instant, settings: &Settings) {
+        self.next = Some((at, settings.clone()));
+    }
+
+    fn begin(&mut self, now: Instant) -> Option<Settings> {
+        if !self.ready || self.sending.is_some() || now < self.next.as_ref()?.0 {
+            return None;
+        }
+        let (_, settings) = self.next.take()?;
+        self.sending = Some(settings.clone());
+        Some(settings)
+    }
+
+    fn complete(&mut self, stored: Option<&Settings>) -> Result<(), String> {
+        let (Some(sent), Some(saved)) = (&self.sending, stored) else {
+            return Err("출력 설정을 다시 확인할 수 없습니다.".into());
+        };
+        if !same(sent, saved) {
+            return Err("다시 읽은 출력 설정이 요청한 값과 다릅니다.".into());
+        }
+        self.sending = None;
+        if self.next.as_ref().is_some_and(|(_, s)| same(s, saved)) {
+            self.next = None;
+        }
+        Ok(())
+    }
+}
+
+struct Live {
+    session: live_bridge::Session,
+    queue: LiveQueue,
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_activation_only_then_latest_edit_after_quiet_time() {
+        let now = Instant::now();
+        let base = Settings::default();
+        let edit = Settings {
+            bypass: true,
+            ..base.clone()
+        };
+        let mut queue = LiveQueue::default();
+        assert!(queue.begin(now).is_none());
+        queue.offer(now, &base);
+        assert!(queue.begin(now).is_none()); // still waiting for approval
+        queue.offer(now + EDIT_DELAY, &edit);
+        queue.ready = true;
+        assert!(
+            queue
+                .begin(now + EDIT_DELAY - Duration::from_millis(1))
+                .is_none()
+        );
+        assert!(same(&queue.begin(now + EDIT_DELAY).unwrap(), &edit));
+        queue.complete(Some(&edit)).unwrap();
+        assert!(queue.begin(now + EDIT_DELAY).is_none());
+    }
+
+    #[test]
+    fn restore_supersedes_queued_edit_and_preserves_in_flight_order() {
+        let now = Instant::now();
+        let original = Settings::default();
+        let edit = Settings {
+            bypass: true,
+            ..original.clone()
+        };
+        let mut queue = LiveQueue {
+            ready: true,
+            ..Default::default()
+        };
+        queue.offer(now, &edit);
+        assert!(same(&queue.begin(now).unwrap(), &edit));
+        queue.offer(now + EDIT_DELAY, &edit);
+        queue.offer(now, &original);
+        assert!(queue.begin(now).is_none());
+        queue.complete(Some(&edit)).unwrap();
+        assert!(same(&queue.begin(now).unwrap(), &original));
+        queue.offer(now, &original);
+        queue.complete(Some(&original)).unwrap();
+        assert!(queue.begin(now + EDIT_DELAY).is_none());
+    }
+
+    #[test]
+    fn invalid_or_stale_work_cannot_replay_into_a_new_session() {
+        let now = Instant::now();
+        let base = Settings::default();
+        let mut queue = LiveQueue {
+            ready: true,
+            ..Default::default()
+        };
+        queue.offer(now, &base);
+        queue.next = None; // an incomplete edit replaces the previous valid draft
+        assert!(queue.begin(now).is_none());
+        assert!(queue.complete(Some(&base)).is_err()); // no request in flight
+        queue.offer(now, &base);
+        queue.begin(now).unwrap();
+        queue.offer(now, &base);
+        assert!(queue.complete(None).is_err());
+        assert!(
+            queue
+                .complete(Some(&Settings {
+                    bypass: true,
+                    ..base
+                }))
+                .is_err()
+        );
+        assert!(queue.begin(now).is_none());
+        let mut fresh = LiveQueue {
+            ready: true,
+            ..Default::default()
+        };
+        assert!(fresh.begin(now + EDIT_DELAY).is_none());
+    }
+
+    #[test]
+    fn import_name_is_a_suggestion_not_a_replacement() {
+        let file = Path::new("Talking.json");
+        assert_eq!(suggested_name(file, ""), "Talking");
+        assert_eq!(suggested_name(file, "내 설정"), "내 설정");
+        assert_eq!(suggested_name(Path::new("bad\nname.json"), ""), "");
+        assert_eq!(suggested_name(Path::new(&"a".repeat(65)), ""), "");
+    }
+}
+
 struct Health {
     battery: g321_control::Battery,
     endpoint: Result<endpoint::Endpoint, String>,
@@ -205,7 +362,9 @@ struct Editor {
     endpoint: Option<Result<endpoint::Endpoint, String>>,
     notice: Option<device_notice::Registration>,
     target: Option<output_session::Target>,
-    launching: Option<output_session::Launch>,
+    live: Option<Live>,
+    edit_due: Option<Instant>,
+    typed_name: bool,
     writing: Option<endpoint::PendingWrite>,
 }
 impl Editor {
@@ -263,7 +422,11 @@ impl Editor {
         } else {
             "저장 안 됨"
         };
+        let queue = self.live.as_ref().map(|live| &live.queue);
         let output = match &self.endpoint {
+            _ if queue.is_some_and(|q| !q.ready) => "승인 대기",
+            _ if queue.is_some_and(|q| q.sending.is_some()) => "적용 요청 중",
+            _ if queue.is_some_and(|q| q.next.is_some()) => "적용 대기",
             _ if self.writing.as_ref().is_some_and(|w| !w.cancelled()) => "적용 요청 중",
             None => "확인 중",
             Some(Err(_)) => "확인 불가",
@@ -361,11 +524,13 @@ impl Editor {
             self.summary(h);
             InvalidateRect(GetDlgItem(h, 204), null(), 0);
         }
-        text(
-            h,
-            224,
-            "미리보기 중 · 직접 조절한 값은 자동으로 저장되지 않습니다.",
-        );
+        if !self.queue_live(h, Instant::now() + EDIT_DELAY) {
+            text(
+                h,
+                224,
+                "미리보기 중 · EQ를 조절했습니다. 이 PC에는 자동으로 저장되지 않습니다.",
+            );
+        }
         Ok(())
     }
     unsafe fn draft(&self, h: HWND) -> Result<Settings, String> {
@@ -407,10 +572,14 @@ impl Editor {
     }
     unsafe fn update_draft(&mut self, h: HWND) -> Result<(), String> {
         KillTimer(h, PREVIEW);
+        let due = self.edit_due.take();
         let draft = self.draft(h).and_then(|s| self.set_working(s));
         self.invalid = draft.is_err();
         self.summary(h);
         draft?;
+        if let Some(at) = due {
+            self.queue_live(h, at);
+        }
         // Do not rewrite active edit controls while the user types.
         if matches!(self.working.preamp, Preamp::Auto) {
             text(h, 205, &format!("{:.2}", self.plan.preamp_db()));
@@ -420,12 +589,17 @@ impl Editor {
         Ok(())
     }
     unsafe fn preview(&mut self, h: HWND) {
+        if self.edit_due.is_none() {
+            KillTimer(h, PREVIEW);
+            return;
+        }
         match self.update_draft(h) {
-            Ok(()) => text(
+            Ok(()) if self.live.is_none() => text(
                 h,
                 224,
                 "미리보기 중 · PC와 G321 출력에 자동으로 저장되지 않습니다.",
             ),
+            Ok(()) => {}
             Err(e) => text(h, 224, &format!("{e} 마지막 유효한 그래프를 표시합니다.")),
         }
     }
@@ -459,14 +633,16 @@ impl Editor {
             return Ok(false);
         }
         KillTimer(h, PREVIEW);
+        self.edit_due = None;
         self.set_working(s)?;
         self.baseline = self.working.clone();
         self.source = source;
         self.selected = 0;
         self.render(h);
+        self.typed_name = false;
         text(h, 229, named.unwrap_or_default());
         // Only explicit list selections and successful imports reach here.
-        // Programmatic list updates, preview and startup are read-only.
+        // Programmatic list updates and startup never request application.
         self.apply_loaded(h);
         Ok(true)
     }
@@ -555,6 +731,7 @@ impl Editor {
         Ok(())
     }
     unsafe fn invalidate_device(&mut self, h: HWND) {
+        self.stop_live(h, "장치 상태가 바뀌어 자동 적용을 중지했습니다. 다시 연결해도 자동으로 적용하지 않습니다.");
         if let Some(write) = &mut self.writing {
             write.cancel();
             text(
@@ -576,6 +753,10 @@ impl Editor {
         self.summary(h);
     }
     unsafe fn unavailable(&mut self, h: HWND, reason: &str) {
+        self.stop_live(
+            h,
+            "장치 상태를 확인할 수 없어 자동 적용을 중지했습니다. 편집값은 유지됩니다.",
+        );
         if let Some(write) = &mut self.writing {
             write.cancel();
         }
@@ -702,62 +883,204 @@ impl Editor {
             }
             write.cancel();
         }
-        text(
-            h,
-            203,
-            &match &endpoint {
-                Ok(ep) if self.target.is_none() && ep.registered() => {
-                    "G321 APO 등록됨 · 출력 적용 활성화 후 출력 모드에서 변경하세요.".into()
-                }
-                Ok(ep) => ep.status().to_owned(),
-                Err(e) => format!("재생 장치: {e} · 편집 가능"),
-            },
-        );
+        if let Some(live) = &self.live {
+            if !endpoint
+                .as_ref()
+                .is_ok_and(|ep| live.session.matches(ep) && ep.saved.is_ok())
+            {
+                self.stop_live(
+                    h,
+                    "G321 연결 또는 출력 설정이 바뀌어 자동 적용을 중지했습니다. 편집값은 유지됩니다.",
+                );
+            } else if live.queue.sending.is_some() {
+                return;
+            }
+        }
+        match &endpoint {
+            Ok(ep) if self.target.is_some() => text(h, 203, ep.status()),
+            Err(e) => text(h, 203, &format!("재생 장치: {e} · 편집 가능")),
+            _ => {}
+        }
         self.endpoint = Some(endpoint);
         self.output_button(h);
         self.summary(h);
     }
 
     unsafe fn output_button(&self, h: HWND) {
-        let label = if self.launching.is_some() {
-            "출력 모드 실행 중"
-        } else if self.target.is_some() {
-            "G321 출력에 적용"
-        } else {
-            "출력 적용 활성화"
+        let label = match &self.live {
+            Some(live) if !live.queue.ready => "승인 요청 취소",
+            Some(_) => "자동 적용 중지",
+            None if self.target.is_some() => "G321 출력에 적용",
+            None => "실시간 적용 시작",
         };
         text(h, 225, label);
-        let available = self.endpoint.as_ref().is_some_and(|r| {
-            r.as_ref().is_ok_and(|ep| match &self.target {
-                Some(t) => t.matches(ep) && ep.writable(),
-                None => ep.registered(),
-            })
+        let endpoint = self.endpoint.as_ref().and_then(|r| r.as_ref().ok());
+        if self.target.is_none()
+            && let Some(ep) = endpoint
+        {
+            let status = match &self.live {
+                Some(live) if !live.queue.ready => {
+                    "관리자 승인 대기 중 · 아직 설정을 보내지 않았습니다."
+                }
+                Some(_) => "실시간 적용 중 · 프리셋이나 EQ를 바꾸면 출력 설정에 반영합니다.",
+                None if ep.registered() && ep.saved.is_err() => {
+                    "기존 출력 설정을 읽을 수 없어 실시간 적용을 시작할 수 없습니다."
+                }
+                None if ep.registered() => {
+                    "편집 전용 · 실시간 적용을 시작하면 Windows 승인 후 현재 편집값을 적용합니다."
+                }
+                None => ep.status(),
+            };
+            text(h, 203, status);
+        }
+        let available = endpoint.is_some_and(|ep| match &self.target {
+            Some(t) => t.matches(ep) && ep.writable(),
+            None => ep.registered() && ep.saved.is_ok(),
         });
         enable(
             h,
             225,
-            available
-                && !DEVICE_CHANGED.get()
-                && self.launching.is_none()
-                && self.writing.is_none()
-                && !output_session::testing(),
+            self.live.is_some()
+                || (available
+                    && !DEVICE_CHANGED.get()
+                    && self.writing.is_none()
+                    && !output_session::testing()),
         );
     }
 
-    /// Called only after an explicit selection/import, never from startup,
-    /// device arrival, loading the saved editor state or a background rescan.
-    unsafe fn apply_loaded(&mut self, h: HWND) {
-        if self.target.is_none() || output_session::testing() {
-            let msg = if self
+    // Incomplete numeric input supersedes the last unsent valid edit. A
+    // synchronous draft read (e.g. switching bands) preserves its deadline.
+    fn begin_edit(&mut self) {
+        self.edit_due = Some(Instant::now() + EDIT_DELAY);
+        if let Some(live) = &mut self.live {
+            live.queue.next = None;
+        }
+    }
+
+    unsafe fn queue_live(&mut self, h: HWND, at: Instant) -> bool {
+        let Some(live) = &mut self.live else {
+            return false;
+        };
+        if self.invalid || DEVICE_CHANGED.get() || IsIconic(h) != 0 || IsWindowVisible(h) == 0 {
+            live.queue.next = None;
+            return false;
+        }
+        live.queue.offer(at, &self.working);
+        text(
+            h,
+            224,
+            if live.queue.ready {
+                "마지막으로 편집한 값을 G321 출력에 반영합니다."
+            } else {
+                "관리자 승인 후 현재 편집값을 적용합니다."
+            },
+        );
+        self.summary(h);
+        true
+    }
+
+    unsafe fn stop_live(&mut self, h: HWND, msg: &str) {
+        if self.live.take().is_none() {
+            return;
+        }
+        KillTimer(h, OUTPUT);
+        self.output_button(h);
+        self.summary(h);
+        text(h, 224, msg);
+    }
+
+    // Each broker instance is bound to a single validated output. Never
+    // promote a health poll taken before a readback over the newer settings.
+    unsafe fn live_tick(&mut self, h: HWND) -> Result<(), String> {
+        let Some(live) = &mut self.live else {
+            return Ok(());
+        };
+        if DEVICE_CHANGED.get()
+            || output_session::testing()
+            || !self
                 .endpoint
                 .as_ref()
-                .is_some_and(|r| r.as_ref().is_ok_and(|e| e.registered()))
+                .is_some_and(|r| r.as_ref().is_ok_and(|ep| live.session.matches(ep)))
+        {
+            return Err("G321 연결이 변경되었습니다.".into());
+        }
+        let mut changed = false;
+        match live.session.poll() {
+            Some(live_bridge::Event::Ready) => {
+                live.queue.ready = true;
+                changed = true;
+                text(h, 224, "실시간 적용을 시작했습니다.");
+            }
+            Some(live_bridge::Event::Applied(ep)) => {
+                if !live.session.matches(&ep) {
+                    return Err("응답을 보낸 G321 출력이 달라졌습니다.".into());
+                }
+                live.queue
+                    .complete(ep.saved.as_ref().ok().and_then(Option::as_ref))?;
+                if let Some(pending) = &mut self.pending {
+                    pending.stale = true;
+                }
+                changed = true;
+                if live.queue.next.is_none()
+                    && !self.invalid
+                    && self.edit_due.is_none()
+                    && ep
+                        .saved
+                        .as_ref()
+                        .is_ok_and(|s| s.as_ref().is_some_and(|v| same(v, &self.working)))
+                {
+                    text(
+                        h,
+                        224,
+                        "G321 출력 설정을 저장하고 다시 확인했습니다. 실제 소리는 재생해서 확인하세요.",
+                    );
+                }
+                self.endpoint = Some(Ok(ep));
+            }
+            Some(live_bridge::Event::Ended(reason)) => return Err(reason),
+            None => {}
+        }
+        if live.queue.next.is_some() && (IsIconic(h) != 0 || IsWindowVisible(h) == 0) {
+            live.queue.next = None;
+            changed = true;
+            text(
+                h,
+                224,
+                "최소화하여 아직 보내지 않은 적용 요청은 취소했습니다.",
+            );
+        }
+        if let Some(next) = live.queue.begin(Instant::now()) {
+            if self.invalid
+                || self.edit_due.is_some()
+                || !same(&next, &self.working)
+                || DEVICE_CHANGED.get()
             {
-                "편집기에 불러왔습니다. 소리를 바꾸려면 출력 모드에서 적용하세요."
-            } else {
-                "편집기에 불러왔습니다. G321 출력에는 적용하지 않았습니다."
-            };
-            text(h, 224, msg);
+                return Err("편집값이나 연결 상태가 바뀌었습니다.".into());
+            }
+            live.session.submit(next)?;
+            if let Some(pending) = &mut self.pending {
+                pending.stale = true;
+            }
+            changed = true;
+            text(h, 224, "G321 출력 설정을 저장하고 확인하는 중입니다.");
+        }
+        if changed {
+            self.output_button(h);
+            self.summary(h);
+        }
+        Ok(())
+    }
+
+    /// Only explicit selections/imports call this, not launch, rescan or reconnect.
+    unsafe fn apply_loaded(&mut self, h: HWND) {
+        if self.target.is_none() || output_session::testing() {
+            if !self.queue_live(h, Instant::now()) {
+                text(
+                    h,
+                    224,
+                    "편집기에 불러왔습니다. G321 출력에는 적용하지 않았습니다.",
+                );
+            }
             return;
         }
         if let Err(err) = self.apply_now(h, self.working.clone()) {
@@ -766,6 +1089,20 @@ impl Editor {
     }
 
     unsafe fn publish(&mut self, h: HWND) -> Result<(), String> {
+        // Stopping must work even with unfinished numeric input.
+        if let Some(live) = &self.live {
+            let msg = if live.queue.ready {
+                "자동 적용을 중지했습니다. 마지막 EQ는 유지됩니다."
+            } else {
+                "실시간 적용 요청을 취소했습니다."
+            };
+            self.stop_live(h, msg);
+            if let Some(pending) = &mut self.pending {
+                pending.stale = true;
+            }
+            self.refresh(h);
+            return Ok(());
+        }
         self.update_draft(h)?;
         if self.target.is_some() {
             return self.apply_now(h, self.working.clone());
@@ -773,26 +1110,24 @@ impl Editor {
         let Some(Ok(ep)) = &self.endpoint else {
             return Err("G321 재생 장치를 먼저 확인하세요.".into());
         };
-        if output_session::testing() || !ep.registered() || self.launching.is_some() {
-            return Err("출력 모드를 열 수 없습니다.".into());
+        if output_session::testing() || !ep.registered() || ep.saved.is_err() {
+            return Err("G321 출력 상태를 확인한 뒤 다시 시도하세요.".into());
         }
-        if !confirm(
-            h,
-            "관리자 승인 후 이 G321 전용 출력 창을 엽니다. 현재 편집값만 복사하고, 이 창은 그대로 둡니다.\n\n새 창에서 적용 버튼을 누르거나 프리셋을 선택·가져올 때만 출력 설정을 바꿉니다. 계속할까요?",
-        ) {
-            return Ok(());
+        // The button and inline status identify exactly what starts. Do not
+        // require an extra modal approval before Windows asks for elevation.
+        if DEVICE_CHANGED.get() || IsIconic(h) != 0 || IsWindowVisible(h) == 0 {
+            return Err("장치 또는 창 상태가 바뀌어 실시간 적용을 시작하지 않았습니다.".into());
         }
-        if DEVICE_CHANGED.get() {
-            return Err("장치 연결이 변경되었습니다.".into());
+        let session = live_bridge::Session::request(ep)?;
+        if SetTimer(h, OUTPUT, 50, None) == 0 {
+            return Err("실시간 적용 상태를 확인할 수 없습니다.".into());
         }
-        self.launching = Some(output_session::Launch::request(ep, &self.working)?);
+        self.live = Some(Live {
+            session,
+            queue: LiveQueue::default(),
+        });
         self.output_button(h);
-        text(
-            h,
-            224,
-            "출력 모드에서 전달한 편집값을 확인하고 ‘G321 출력에 적용’을 누르세요.",
-        );
-        SetTimer(h, OUTPUT, 300, None);
+        self.queue_live(h, Instant::now());
         Ok(())
     }
 
@@ -851,19 +1186,15 @@ impl Editor {
     }
 
     unsafe fn output_tick(&mut self, h: HWND) {
-        if let Some(launch) = &mut self.launching {
-            let result = launch.finished();
-            if matches!(result, Ok(false)) {
-                return;
+        if self.live.is_some() {
+            if let Err(err) = self.live_tick(h) {
+                self.stop_live(
+                    h,
+                    &format!("{err} 자동 적용을 중지했습니다. 편집값은 유지됩니다."),
+                );
+                self.invalidate_device(h);
+                self.refresh(h);
             }
-            self.launching = None;
-            KillTimer(h, OUTPUT);
-            let msg = result
-                .err()
-                .unwrap_or_else(|| "출력 모드를 닫았습니다. 이 창의 편집값은 유지됩니다.".into());
-            text(h, 224, &msg);
-            self.output_button(h);
-            self.refresh(h);
             return;
         }
         let Some(write) = &mut self.writing else {
@@ -924,7 +1255,9 @@ impl Editor {
         }
         match (id, code) {
             (202, 0) => self.refresh(h),
+            (229, EN_CHANGE) => self.typed_name = true,
             (205 | 214 | 215 | 216, EN_CHANGE) => {
+                self.begin_edit();
                 // Coalesce rapid keystrokes. Explicit actions always read the
                 // controls synchronously, even before this timer fires.
                 enable(h, 233, true);
@@ -948,10 +1281,12 @@ impl Editor {
                     text(h, 215, &gain.to_string());
                 }
                 enable(h, 215, has_gain);
+                self.begin_edit();
                 self.preview(h);
             }
             (206 | 207 | 230 | 212, 0) => {
                 enable(h, 205, !checked(h, 206));
+                self.begin_edit();
                 self.preview(h);
             }
             (208, 0) => {
@@ -961,10 +1296,14 @@ impl Editor {
                 text(
                     h,
                     224,
-                    "편집값을 이 PC에 저장했습니다. 프리셋 원본과 G321 출력은 변경하지 않았습니다.",
+                    "편집값을 이 PC에 저장했습니다. 프리셋 원본은 그대로입니다.",
                 );
             }
             (210 | 211, 0) => {
+                self.edit_due = None;
+                if let Some(live) = &mut self.live {
+                    live.queue.next = None;
+                }
                 let mut s = self.draft(h)?;
                 if id == 210 {
                     if s.bands.len() >= MAX_FILTERS {
@@ -986,11 +1325,13 @@ impl Editor {
                     self.selected = self.working.bands.len() - 1;
                 }
                 self.render(h);
-                text(
-                    h,
-                    224,
-                    "필터를 편집했습니다. 저장된 설정은 바뀌지 않습니다.",
-                );
+                if !self.queue_live(h, Instant::now() + EDIT_DELAY) {
+                    text(
+                        h,
+                        224,
+                        "필터를 편집했습니다. 저장된 설정은 바뀌지 않습니다.",
+                    );
+                }
             }
             (217, LBN_SELCHANGE) => {
                 let (portable, name) = self.preset_key(h).ok_or("불러올 프리셋을 선택하세요.")?;
@@ -1019,10 +1360,7 @@ impl Editor {
             }
             (219, 0) => {
                 let name = read(h, 229).trim().to_owned();
-                if name.is_empty()
-                    || name.chars().count() > 64
-                    || name.chars().any(char::is_control)
-                {
+                if !valid_preset_name(&name) {
                     return Err("프리셋 이름은 1~64자로 입력하세요.".into());
                 }
                 self.update_draft(h)?;
@@ -1041,6 +1379,7 @@ impl Editor {
                 }
                 self.baseline = self.working.clone();
                 self.source = local_name(&name);
+                self.typed_name = false;
                 text(h, 229, &name);
                 self.preset_list(h, Some((false, name)));
                 self.summary(h);
@@ -1068,6 +1407,7 @@ impl Editor {
                     self.source = format!("삭제한 프리셋 / {name}");
                 }
                 if read(h, 229).trim() == name {
+                    self.typed_name = false;
                     text(h, 229, "");
                 }
                 self.preset_list(h, None);
@@ -1084,7 +1424,14 @@ impl Editor {
                         presets::load_autoeq(&path)?
                     };
                     let source = imported_name(&path, if json { "JSON" } else { "AutoEQ" });
-                    if self.load(h, s, source, None)? {
+                    let typed = if self.typed_name {
+                        read(h, 229)
+                    } else {
+                        String::new()
+                    };
+                    let suggestion = suggested_name(&path, &typed);
+                    if self.load(h, s, source, Some(&suggestion))? {
+                        self.typed_name = !typed.trim().is_empty();
                         self.preset_list(h, None);
                     }
                 }
@@ -1110,13 +1457,16 @@ impl Editor {
             (225, 0) => self.publish(h)?,
             (233, 0) => {
                 KillTimer(h, PREVIEW);
+                self.edit_due = None;
                 self.set_working(self.baseline.clone())?;
                 self.render(h);
-                text(
-                    h,
-                    224,
-                    "불러왔을 때의 값으로 되돌렸습니다. 저장된 설정은 바뀌지 않습니다.",
-                );
+                if !self.queue_live(h, Instant::now()) {
+                    text(
+                        h,
+                        224,
+                        "불러왔을 때의 값으로 되돌렸습니다. 저장된 설정은 바뀌지 않습니다.",
+                    );
+                }
             }
             _ => {}
         }
@@ -1170,6 +1520,31 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: usize, l: isize) -> isize
     let state = GetWindowLongPtrW(h, GWLP_USERDATA) as *const RefCell<Editor>;
     if state.is_null() {
         return 0;
+    }
+    if msg == WM_SIZE
+        && w == SIZE_MINIMIZED as usize
+        && let Ok(mut editor) = (*state).try_borrow_mut()
+        && editor.live.is_some()
+    {
+        // Consume the numeric preview timer as a local draft, even if the
+        // user restores the dialog before its ordinary debounce deadline.
+        let editing = editor.edit_due.is_some();
+        if editing {
+            let _ = editor.update_draft(h);
+        }
+        if editor
+            .live
+            .as_mut()
+            .is_some_and(|l| l.queue.next.take().is_some())
+            || editing
+        {
+            text(
+                h,
+                224,
+                "최소화하여 아직 보내지 않은 적용 요청은 취소했습니다.",
+            );
+            editor.summary(h);
+        }
     }
     let handled = TRAY.with(|t| {
         let Ok(mut tray) = t.try_borrow_mut() else {
@@ -1289,6 +1664,7 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: usize, l: isize) -> isize
         }
         WM_CLOSE | WM_COMMAND => {
             if editor.can_discard(h, true) {
+                editor.live = None;
                 editor.writing = None;
                 for timer in [POLL, PREVIEW, RECONNECT, RETRY, POLL_READY, OUTPUT] {
                     KillTimer(h, timer);
@@ -1303,6 +1679,9 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: usize, l: isize) -> isize
     }
 }
 fn main() {
+    if live_bridge::try_run_from_args() {
+        return;
+    }
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         if InitCommonControlsEx(&INITCOMMONCONTROLSEX {
@@ -1333,7 +1712,9 @@ fn main() {
                 endpoint: None,
                 notice: None,
                 target,
-                launching: None,
+                live: None,
+                edit_due: None,
+                typed_name: false,
                 writing: None,
                 lib,
                 selected: 0,

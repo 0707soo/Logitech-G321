@@ -1,19 +1,16 @@
-//! Explicit, output-only UAC session. No service, user-writable handoff file,
-//! elevated IPC, or automatic command at startup. The sole payload is a bounded
-//! copy of the numeric v1 EQ and a fixed render ID + effect tag, never a path,
-//! preset name, or serialized operation.
+//! Trust checks shared by explicit, ephemeral G321 output sessions. The
+//! --g321-output parser remains for the legacy numeric-only editor handoff.
+//! The main window now launches only the headless live_bridge helper.
 use super::endpoint::{Effect, Endpoint, valid_render};
 use g321_settings::Settings;
 use std::{
-    fmt::Write,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::MetadataExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
     ptr::null_mut,
-    sync::mpsc::{self, Receiver},
 };
 use windows_sys::{
     Win32::{
@@ -23,9 +20,8 @@ use windows_sys::{
         System::{
             Com::*,
             SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
-            Threading::*,
         },
-        UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
+        UI::{Shell::*, WindowsAndMessaging::SW_HIDE},
     },
     core::w,
 };
@@ -44,13 +40,23 @@ pub struct Target {
 }
 
 impl Target {
+    pub(super) fn authorize(ep: &Endpoint) -> Result<Self, String> {
+        if testing() || !ep.writable() || ep.saved.is_err() || !valid_render(ep.id()) {
+            return Err(INVALID.into());
+        }
+        Ok(Self {
+            id: ep.id().into(),
+            effect: ep.effect().ok_or(INVALID)?,
+        })
+    }
+
     pub fn matches(&self, ep: &Endpoint) -> bool {
         self.id.eq_ignore_ascii_case(ep.id()) && Some(self.effect) == ep.effect()
     }
 }
 
 impl Effect {
-    fn tag(self) -> &'static str {
+    pub(super) fn tag(self) -> &'static str {
         match self {
             Self::Direct => "direct",
             Self::Legacy => "legacy",
@@ -70,6 +76,7 @@ pub fn testing() -> bool {
     std::env::var_os("G321_TEST_NO_PUBLISH").is_some_and(|v| v == "1")
 }
 
+#[cfg(test)]
 fn parameters(id: &str, effect: Effect, initial: &Settings) -> Result<String, String> {
     if !valid_render(id) {
         return Err(INVALID.into());
@@ -79,6 +86,7 @@ fn parameters(id: &str, effect: Effect, initial: &Settings) -> Result<String, St
     if json.len() > MAX_BYTES {
         return Err("출력 모드로 전달할 설정이 너무 큽니다.".into());
     }
+    use std::fmt::Write;
     let mut args = format!("{MODE} {id} {} ", effect.tag());
     for byte in json {
         write!(&mut args, "{byte:02x}").expect("writing to String");
@@ -255,7 +263,7 @@ pub fn packaged_server(registered: &str) -> bool {
     known_folder(&FOLDERID_System).is_some_and(|system| in_package(&system, registered))
 }
 
-fn installed_exe() -> Result<PathBuf, String> {
+pub(super) fn installed_exe() -> Result<PathBuf, String> {
     let root = known_folder(&FOLDERID_ProgramFiles).ok_or(NOT_INSTALLED)?;
     let base = root.join("G321 Control");
     let app = base.join("App");
@@ -297,7 +305,7 @@ pub fn startup() -> Result<Option<(Target, Settings)>, String> {
     )))
 }
 
-fn launch(args: &str) -> Result<OwnedHandle, String> {
+pub(super) fn launch(args: &str) -> Result<OwnedHandle, String> {
     let exe = installed_exe()?;
     let dir = wide(exe.parent().ok_or(NOT_INSTALLED)?);
     let file = wide(&exe);
@@ -310,7 +318,7 @@ fn launch(args: &str) -> Result<OwnedHandle, String> {
             lpFile: file.as_ptr(),
             lpParameters: args.as_ptr(),
             lpDirectory: dir.as_ptr(),
-            nShow: SW_SHOWNORMAL,
+            nShow: SW_HIDE,
             ..Default::default()
         };
         if ShellExecuteExW(&mut info) == 0 || info.hProcess.is_null() {
@@ -319,57 +327,6 @@ fn launch(args: &str) -> Result<OwnedHandle, String> {
             );
         }
         Ok(OwnedHandle::from_raw_handle(info.hProcess))
-    }
-}
-
-pub enum Launch {
-    Request(Receiver<Result<OwnedHandle, String>>),
-    Active(OwnedHandle),
-}
-
-impl Launch {
-    pub fn request(endpoint: &Endpoint, settings: &Settings) -> Result<Self, String> {
-        if testing() || !endpoint.registered() {
-            return Err(INVALID.into());
-        }
-        let args = parameters(endpoint.id(), endpoint.effect().ok_or(INVALID)?, settings)?;
-        let expected = endpoint.clone();
-        let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .spawn(move || unsafe {
-                let init = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED as u32);
-                let result = if init >= 0 {
-                    // Hotplug or unregistration during consent must not trigger UAC.
-                    let result = super::endpoint::inspect().and_then(|now| {
-                        if now.same_output(&expected) && now.registered() {
-                            launch(&args)
-                        } else {
-                            Err("장치 연결이 변경되었습니다. 출력 모드를 열지 않았습니다.".into())
-                        }
-                    });
-                    CoUninitialize();
-                    result
-                } else {
-                    Err("출력 모드를 시작하지 못했습니다.".into())
-                };
-                let _ = tx.send(result);
-            })
-            .map_err(|e| e.to_string())?;
-        Ok(Self::Request(rx))
-    }
-
-    // Nonblocking. Returning true means the independent output window closed.
-    pub fn finished(&mut self) -> Result<bool, String> {
-        if let Self::Request(rx) = self {
-            match rx.try_recv() {
-                Ok(result) => *self = Self::Active(result?),
-                Err(mpsc::TryRecvError::Empty) => return Ok(false),
-                Err(_) => return Err("출력 모드 시작에 실패했습니다.".into()),
-            }
-        }
-        Ok(matches!(self, Self::Active(child) if unsafe {
-            WaitForSingleObject(child.as_raw_handle(), 0) != WAIT_TIMEOUT
-        }))
     }
 }
 
