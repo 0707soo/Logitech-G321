@@ -4,6 +4,7 @@
 mod device_notice;
 mod endpoint;
 mod graph;
+mod output_session;
 mod presets;
 mod tray;
 use g321_peq::{Filter, Kind, MAX_FILTERS, Plan, Preamp};
@@ -22,17 +23,21 @@ use windows_sys::Win32::{
     Graphics::Gdi::InvalidateRect,
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        Controls::{DRAWITEMSTRUCT, Dialogs::*},
+        Controls::{
+            DRAWITEMSTRUCT, Dialogs::*, ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+        },
         HiDpi::*,
         WindowsAndMessaging::*,
     },
 };
+const TBM_GETPOS: u32 = WM_USER; // commctrl.h: this alias is absent in windows-sys 0.61.
 const READY: u32 = WM_APP + 1;
 const POLL: usize = 1;
 const PREVIEW: usize = 2;
 const RECONNECT: usize = 3;
 const RETRY: usize = 4;
 const POLL_READY: usize = 5;
+const OUTPUT: usize = 6;
 
 const KINDS: [Kind; 5] = [
     Kind::Peak,
@@ -194,20 +199,27 @@ struct Editor {
     source: String,
     invalid: bool,
     selected: usize,
+    advanced: bool,
     plan: Plan,
     pending: Option<Pending>,
     endpoint: Option<Result<endpoint::Endpoint, String>>,
     notice: Option<device_notice::Registration>,
+    target: Option<output_session::Target>,
+    launching: Option<output_session::Launch>,
+    writing: Option<endpoint::PendingWrite>,
 }
 impl Editor {
     // Older PC saves contain the EQ but not its name. Never imply we know
     // which preset was loaded when more than one has identical values.
     fn initial_source(lib: &Library) -> String {
+        if lib.is_output() {
+            return "편집기에서 가져온 설정".into();
+        }
         if !lib.saved {
             return if lib.read_only {
                 "복구 모드".into()
             } else {
-                "내장 설정 / Presence + Treble".into()
+                "내장 설정 / Default".into()
             };
         }
         let mut names = lib
@@ -240,7 +252,9 @@ impl Editor {
         };
         text(h, 231, &format!("편집 중: {marker}{}", self.source));
         enable(h, 233, changed);
-        let pc = if self.lib.read_only {
+        let pc = if self.lib.is_output() {
+            "출력 전용 창"
+        } else if self.lib.read_only {
             "읽기 전용"
         } else if self.invalid {
             "입력 확인 필요"
@@ -250,6 +264,7 @@ impl Editor {
             "저장 안 됨"
         };
         let output = match &self.endpoint {
+            _ if self.writing.as_ref().is_some_and(|w| !w.cancelled()) => "적용 요청 중",
             None => "확인 중",
             Some(Err(_)) => "확인 불가",
             Some(Ok(ep)) => match &ep.saved {
@@ -316,8 +331,42 @@ impl Editor {
             send(h, 213, CB_SETCURSEL, usize::MAX, 0);
             check(h, 212, false);
         }
+        graph::layout(h, s, self.advanced);
         self.summary(h);
         InvalidateRect(GetDlgItem(h, 204), null(), 0);
+    }
+    unsafe fn slider(&mut self, h: HWND, slot: usize) -> Result<(), String> {
+        if self.advanced {
+            return Ok(());
+        }
+        let pos = send(h, graph::FIRST_SLIDER + slot as i32, TBM_GETPOS, 0, 0);
+        let mut next = self.working.clone();
+        let Some(index) = graph::adjust(&mut next, slot, pos) else {
+            return Ok(());
+        };
+        let new_bands = self.working.bands.is_empty();
+        self.set_working(next)?;
+        // Populate the hidden advanced controls on first edit, so saving,
+        // exporting and switching views all use this exact same draft.
+        if new_bands || self.selected != index {
+            self.selected = index;
+            self.render(h);
+        } else {
+            let f = &self.working.bands[index];
+            graph::update_level(h, slot, f);
+            text(h, 215, &f.gain_db.to_string());
+            if matches!(self.working.preamp, Preamp::Auto) {
+                text(h, 205, &format!("{:.2}", self.plan.preamp_db()));
+            }
+            self.summary(h);
+            InvalidateRect(GetDlgItem(h, 204), null(), 0);
+        }
+        text(
+            h,
+            224,
+            "미리보기 중 · 직접 조절한 값은 자동으로 저장되지 않습니다.",
+        );
+        Ok(())
     }
     unsafe fn draft(&self, h: HWND) -> Result<Settings, String> {
         let mut s = self.working.clone();
@@ -416,15 +465,9 @@ impl Editor {
         self.selected = 0;
         self.render(h);
         text(h, 229, named.unwrap_or_default());
-        text(
-            h,
-            224,
-            if self.lib.read_only {
-                presets::RECOVERY_MESSAGE
-            } else {
-                "편집기에 불러왔습니다. 새 이름으로 저장하면 내 프리셋이 추가됩니다."
-            },
-        );
+        // Only explicit list selections and successful imports reach here.
+        // Programmatic list updates, preview and startup are read-only.
+        self.apply_loaded(h);
         Ok(true)
     }
     fn save_pc(&mut self) -> Result<(), String> {
@@ -443,6 +486,17 @@ impl Editor {
             .map(|n| (false, n))
             .chain(self.lib.portable.keys().map(|n| (true, n)))
     }
+    fn active_key(&self) -> Option<(bool, String)> {
+        self.preset_choices()
+            .find(|(portable, name)| {
+                if *portable {
+                    self.source == **name
+                } else {
+                    self.source == local_name(name)
+                }
+            })
+            .map(|(p, n)| (p, n.clone()))
+    }
     unsafe fn preset_key(&self, h: HWND) -> Option<(bool, String)> {
         let index = send(h, 217, LB_GETCURSEL, 0, 0);
         if index < 0 {
@@ -456,14 +510,12 @@ impl Editor {
         send(h, 217, LB_RESETCONTENT, 0, 0);
         let mut select = None;
         for (i, (portable, name)) in self.preset_choices().enumerate() {
-            let section = if portable { "파일" } else { "내 프리셋" };
-            send(
-                h,
-                217,
-                LB_ADDSTRING,
-                0,
-                wide(&format!("{section} · {name}")).as_ptr() as isize,
-            );
+            let label = if portable {
+                name.strip_prefix("실행 폴더 / ").unwrap_or(name).to_owned()
+            } else {
+                format!("내 프리셋 · {name}")
+            };
+            send(h, 217, LB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
             if selected
                 .as_ref()
                 .is_some_and(|(p, n)| *p == portable && n == name)
@@ -474,7 +526,6 @@ impl Editor {
         if let Some(index) = select {
             send(h, 217, LB_SETCURSEL, index, 0);
         }
-        enable(h, 218, select.is_some());
         enable(
             h,
             220,
@@ -495,10 +546,7 @@ impl Editor {
                 .last()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
-            let mut msg = format!(
-                "파일 프리셋 {}개 · 사용자 폴더: {folder}",
-                self.lib.portable.len()
-            );
+            let mut msg = format!("파일 프리셋 {}개 · 폴더: {folder}", self.lib.portable.len());
             if let Some(warning) = warnings.first() {
                 msg = format!("일부 파일 제외: {warning}");
             }
@@ -507,6 +555,14 @@ impl Editor {
         Ok(())
     }
     unsafe fn invalidate_device(&mut self, h: HWND) {
+        if let Some(write) = &mut self.writing {
+            write.cancel();
+            text(
+                h,
+                224,
+                "장치 상태가 바뀌어 적용 확인을 중단했습니다. 재연결 후 자동으로 적용하지 않습니다.",
+            );
+        }
         if let Some(pending) = &mut self.pending {
             pending.stale = true;
         }
@@ -514,10 +570,15 @@ impl Editor {
         enable(h, 225, false);
         text(h, 201, "연결 상태 및 배터리 조회 중…");
         text(h, 203, "재생 장치 조회 중…");
-        update_icon(h, tray::Battery::Unknown);
+        if self.target.is_none() {
+            update_icon(h, tray::Battery::Unknown);
+        }
         self.summary(h);
     }
     unsafe fn unavailable(&mut self, h: HWND, reason: &str) {
+        if let Some(write) = &mut self.writing {
+            write.cancel();
+        }
         self.endpoint = Some(Err(reason.into()));
         enable(h, 225, false);
         text(h, 201, "배터리 확인 불가");
@@ -526,7 +587,9 @@ impl Editor {
             203,
             &format!("재생 장치: {reason} · 이 PC에서 편집 가능"),
         );
-        update_icon(h, tray::Battery::Unknown);
+        if self.target.is_none() {
+            update_icon(h, tray::Battery::Unknown);
+        }
         self.summary(h);
     }
     unsafe fn refresh(&mut self, h: HWND) {
@@ -549,6 +612,7 @@ impl Editor {
         // The timer also drains a reply if READY gets lost during a modal loop.
         SetTimer(h, POLL_READY, 250, None);
         let hwnd = h as usize;
+        let output_only = self.target.is_some();
         if std::thread::Builder::new()
             .spawn(move || {
                 let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -562,7 +626,11 @@ impl Editor {
                 if tx
                     .send(Health {
                         endpoint,
-                        battery: g321_control::read_battery(),
+                        battery: if output_only {
+                            g321_control::Battery::Unavailable(String::new())
+                        } else {
+                            g321_control::read_battery()
+                        },
                     })
                     .is_ok()
                 {
@@ -608,62 +676,250 @@ impl Editor {
             self.unavailable(h, "조회 실패 · 상태를 새로 고치세요.");
             return;
         };
-        text(h, 201, &v.battery.to_string());
-        update_icon(h, tray::Battery::from(&v.battery));
-        enable(h, 225, v.endpoint.as_ref().is_ok_and(|e| e.writable()));
+        if self.target.is_none() {
+            text(h, 201, &v.battery.to_string());
+            update_icon(h, tray::Battery::from(&v.battery));
+        } else {
+            text(
+                h,
+                201,
+                "출력 모드 · 프리셋 선택 또는 가져오기 시 바로 적용 요청",
+            );
+        }
+        let endpoint = v.endpoint.and_then(|ep| {
+            if self.target.as_ref().is_some_and(|t| !t.matches(ep.id())) {
+                return Err("출력 모드를 연 장치와 다릅니다. 새 장치를 확인하세요.".into());
+            }
+            Ok(ep)
+        });
+        // An in-flight write owns its own snapshot; never promote an old poll
+        // over a successful readback. A disappearing endpoint cancels the queue.
+        if let Some(write) = &mut self.writing {
+            if endpoint.as_ref().is_ok_and(|ep| ep.writable()) {
+                return;
+            }
+            write.cancel();
+        }
         text(
             h,
             203,
-            &match &v.endpoint {
+            &match &endpoint {
+                Ok(ep) if self.target.is_none() && ep.registered() => {
+                    "G321 APO 등록됨 · 출력 적용 활성화 후 출력 모드에서 변경하세요.".into()
+                }
                 Ok(ep) => ep.status().to_owned(),
-                Err(e) => format!("재생 장치: {e} · 이 PC에서 편집 가능"),
+                Err(e) => format!("재생 장치: {e} · 편집 가능"),
             },
         );
-        self.endpoint = Some(v.endpoint);
+        self.endpoint = Some(endpoint);
+        self.output_button(h);
         self.summary(h);
     }
+
+    unsafe fn output_button(&self, h: HWND) {
+        let label = if self.launching.is_some() {
+            "출력 모드 실행 중"
+        } else if self.target.is_some() {
+            "G321 출력에 적용"
+        } else {
+            "출력 적용 활성화"
+        };
+        text(h, 225, label);
+        let available = self.endpoint.as_ref().is_some_and(|r| {
+            r.as_ref().is_ok_and(|ep| match &self.target {
+                Some(t) => t.matches(ep.id()) && ep.writable(),
+                None => ep.registered(),
+            })
+        });
+        enable(
+            h,
+            225,
+            available
+                && !DEVICE_CHANGED.get()
+                && self.launching.is_none()
+                && self.writing.is_none()
+                && !output_session::testing(),
+        );
+    }
+
+    /// Called only after an explicit selection/import, never from startup,
+    /// device arrival, loading the saved editor state or a background rescan.
+    unsafe fn apply_loaded(&mut self, h: HWND) {
+        if self.target.is_none() || output_session::testing() {
+            let msg = if self
+                .endpoint
+                .as_ref()
+                .is_some_and(|r| r.as_ref().is_ok_and(|e| e.registered()))
+            {
+                "편집기에 불러왔습니다. 소리를 바꾸려면 출력 모드에서 적용하세요."
+            } else {
+                "편집기에 불러왔습니다. G321 출력에는 적용하지 않았습니다."
+            };
+            text(h, 224, msg);
+            return;
+        }
+        if let Err(err) = self.apply_now(h, self.working.clone()) {
+            text(h, 224, &format!("편집기에 불러왔습니다. {err}"));
+        }
+    }
+
     unsafe fn publish(&mut self, h: HWND) -> Result<(), String> {
         self.update_draft(h)?;
-        let Some(Ok(ep)) = &mut self.endpoint else {
+        if self.target.is_some() {
+            return self.apply_now(h, self.working.clone());
+        }
+        let Some(Ok(ep)) = &self.endpoint else {
             return Err("G321 재생 장치를 먼저 확인하세요.".into());
         };
-        if !ep.writable() {
-            return Err(ep.status().into());
+        if output_session::testing() || !ep.registered() || self.launching.is_some() {
+            return Err("출력 모드를 열 수 없습니다.".into());
         }
-        let overwrite_invalid = ep.saved.is_err();
-        if overwrite_invalid
-            && !confirm(
-                h,
-                "기존 G321 출력 설정의 형식이 올바르지 않습니다. 현재 편집값으로 덮어쓸까요?",
-            )
-        {
+        if !confirm(
+            h,
+            "관리자 승인 후 이 G321 전용 출력 창을 엽니다. 현재 편집값만 복사하고, 이 창은 그대로 둡니다.\n\n새 창에서 적용 버튼을 누르거나 프리셋을 선택·가져올 때만 출력 설정을 바꿉니다. 계속할까요?",
+        ) {
             return Ok(());
         }
         if DEVICE_CHANGED.get() {
-            return Err("장치 연결이 바뀌었습니다. 상태 확인 후 다시 저장하세요.".into());
+            return Err("장치 연결이 변경되었습니다.".into());
         }
-        // A pre-write snapshot must not overwrite the verified result.
-        if let Some(pending) = &mut self.pending {
-            pending.stale = true;
-            pending.queued = true;
-        }
-        match endpoint::publish_to(ep, &self.working, overwrite_invalid) {
-            Ok(updated) => *ep = updated,
-            Err(e) => {
-                self.invalidate_device(h);
-                self.refresh(h);
-                return Err(e);
-            }
-        }
-        self.summary(h);
+        self.launching = Some(output_session::Launch::request(ep.id(), &self.working)?);
+        self.output_button(h);
         text(
             h,
             224,
-            "G321 출력에 설정을 저장했습니다. 실제 소리에 반영됐는지는 확인할 수 없습니다.",
+            "출력 모드에서 전달한 편집값을 확인하고 ‘G321 출력에 적용’을 누르세요.",
         );
+        SetTimer(h, OUTPUT, 300, None);
         Ok(())
     }
+
+    unsafe fn apply_now(&mut self, h: HWND, settings: Settings) -> Result<(), String> {
+        let (Some(target), Some(Ok(ep))) = (&self.target, &self.endpoint) else {
+            return Err("출력을 확인한 후 적용 버튼을 누르세요.".into());
+        };
+        if !target.matches(ep.id())
+            || !ep.writable()
+            || DEVICE_CHANGED.get()
+            || output_session::testing()
+        {
+            return Err("대상 장치와 쓰기 권한을 확인할 수 없어 적용하지 않았습니다.".into());
+        }
+        if let Some(write) = &mut self.writing {
+            if write.cancelled() {
+                return Err("이전 요청이 끝난 후 다시 적용하세요.".into());
+            }
+            // Keep only the latest explicit selection. A failed or invalidated
+            // write drops it, so a future reconnect cannot apply it by surprise.
+            write.next = Some(settings);
+            text(
+                h,
+                224,
+                "이전 요청이 끝나면 마지막으로 선택한 설정을 적용합니다.",
+            );
+            return Ok(());
+        }
+        let confirmed = ep.saved.is_err();
+        if confirmed
+            && !confirm(
+                h,
+                "기존 G321 출력 설정의 형식이 올바르지 않습니다. 이 설정으로 덮어쓸까요?",
+            )
+        {
+            text(h, 224, "출력을 변경하지 않았습니다. 편집값은 유지됩니다.");
+            return Ok(());
+        }
+        if DEVICE_CHANGED.get() {
+            return Err("장치 연결이 변경되었습니다.".into());
+        }
+        if let Some(pending) = &mut self.pending {
+            pending.stale = true;
+        }
+        self.writing = Some(endpoint::PendingWrite::start(
+            target.clone(),
+            ep.clone(),
+            settings,
+            confirmed,
+        )?);
+        self.output_button(h);
+        self.summary(h);
+        text(h, 224, "G321 출력 설정을 저장하고 다시 확인하는 중입니다.");
+        SetTimer(h, OUTPUT, 60, None);
+        Ok(())
+    }
+
+    unsafe fn output_tick(&mut self, h: HWND) {
+        if let Some(launch) = &mut self.launching {
+            let result = launch.finished();
+            if matches!(result, Ok(false)) {
+                return;
+            }
+            self.launching = None;
+            KillTimer(h, OUTPUT);
+            let msg = result
+                .err()
+                .unwrap_or_else(|| "출력 모드를 닫았습니다. 이 창의 편집값은 유지됩니다.".into());
+            text(h, 224, &msg);
+            self.output_button(h);
+            self.refresh(h);
+            return;
+        }
+        let Some(write) = &mut self.writing else {
+            KillTimer(h, OUTPUT);
+            return;
+        };
+        let Some(result) = write.poll() else {
+            if !write.cancelled() && write.expired() {
+                write.cancel();
+                self.endpoint = None;
+                self.summary(h);
+                text(
+                    h,
+                    224,
+                    "출력 응답이 늦습니다. 저장 여부를 확인할 때까지 다음 요청을 중단합니다.",
+                );
+            }
+            return;
+        };
+        KillTimer(h, OUTPUT);
+        let cancelled = write.cancelled() || DEVICE_CHANGED.get();
+        let next = write.next.take();
+        self.writing = None;
+        if let Some(pending) = &mut self.pending {
+            pending.stale = true;
+        }
+        if cancelled {
+            self.invalidate_device(h);
+            self.refresh(h);
+            return;
+        }
+        match result {
+            Ok(ep) => {
+                self.endpoint = Some(Ok(ep));
+                self.output_button(h);
+                self.summary(h);
+                text(
+                    h,
+                    224,
+                    "G321 출력 설정을 저장하고 다시 읽었습니다. 실제 소리 반영 여부는 확인할 수 없습니다.",
+                );
+                if let Some(settings) = next
+                    && let Err(err) = self.apply_now(h, settings)
+                {
+                    text(h, 224, &err);
+                }
+            }
+            Err(err) => {
+                self.invalidate_device(h);
+                self.refresh(h);
+                text(h, 224, &format!("{err} 편집값은 유지됩니다."));
+            }
+        }
+    }
     unsafe fn command(&mut self, h: HWND, id: i32, code: u32) -> Result<(), String> {
+        if self.lib.is_output() && matches!(id, 208 | 219 | 220 | 227) {
+            return Err("출력 전용 창에서는 개인 파일을 저장하거나 삭제할 수 없습니다.".into());
+        }
         match (id, code) {
             (202, 0) => self.refresh(h),
             (205 | 214 | 215 | 216, EN_CHANGE) => {
@@ -735,12 +991,6 @@ impl Editor {
                 );
             }
             (217, LBN_SELCHANGE) => {
-                if let Some((portable, _)) = self.preset_key(h) {
-                    enable(h, 218, true);
-                    enable(h, 220, !portable && !self.lib.read_only);
-                }
-            }
-            (218, 0) | (217, LBN_DBLCLK) => {
                 let (portable, name) = self.preset_key(h).ok_or("불러올 프리셋을 선택하세요.")?;
                 let map = if portable {
                     &self.lib.portable
@@ -751,10 +1001,18 @@ impl Editor {
                     .get(&name)
                     .ok_or("프리셋 목록을 다시 검색하세요.")?
                     .clone();
-                if portable {
-                    self.load(h, s, name, None)?;
+                let loaded = if portable {
+                    self.load(h, s, name, None)?
                 } else {
-                    self.load(h, s, local_name(&name), Some(&name))?;
+                    self.load(h, s, local_name(&name), Some(&name))?
+                };
+                if loaded {
+                    enable(h, 220, !portable && !self.lib.read_only);
+                } else {
+                    // Cancelling a discard prompt must not leave a different
+                    // preset highlighted (or the wrong delete target).
+                    let previous = self.active_key();
+                    self.preset_list(h, previous);
                 }
             }
             (219, 0) => {
@@ -817,6 +1075,7 @@ impl Editor {
             (221 | 226, 0) => {
                 let json = id == 226;
                 if let Some(path) = pick(h, json, false) {
+                    self.lib.check_import(&path)?;
                     let s = if json {
                         presets::load_json(&path)?
                     } else {
@@ -839,26 +1098,12 @@ impl Editor {
             (228, 0) => {
                 self.scan_presets(h, true)?;
             }
-            (222 | 223, 0) => {
-                let name = if id == 222 {
-                    "Presence + Treble"
-                } else {
-                    "Default"
-                };
-                let key = format!("실행 폴더 / {name}");
-                let s = self
-                    .lib
-                    .portable
-                    .get(&key)
-                    .ok_or_else(|| {
-                        format!(
-                            "기본 프리셋 ‘{name}’을 불러올 수 없습니다. JSON 파일을 확인하세요."
-                        )
-                    })?
-                    .clone();
-                if self.load(h, s, key.clone(), None)? {
-                    self.preset_list(h, Some((true, key)));
+            (234, 0) => {
+                if self.advanced {
+                    self.update_draft(h)?;
                 }
+                self.advanced = !self.advanced;
+                self.render(h);
             }
             (225, 0) => self.publish(h)?,
             (233, 0) => {
@@ -900,7 +1145,10 @@ unsafe fn pick(h: HWND, json: bool, save: bool) -> Option<PathBuf> {
         lpstrFile: buf.as_mut_ptr(),
         nMaxFile: buf.len() as u32,
         lpstrDefExt: ext.as_ptr(),
-        Flags: OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | if save { 0 } else { OFN_FILEMUSTEXIST },
+        Flags: OFN_NOCHANGEDIR
+            | OFN_DONTADDTORECENT
+            | OFN_PATHMUSTEXIST
+            | if save { 0 } else { OFN_FILEMUSTEXIST },
         ..Default::default()
     };
     let ok = if save {
@@ -952,16 +1200,8 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: usize, l: isize) -> isize
     match msg {
         WM_INITDIALOG => {
             entries(h, 213, LABELS.iter().map(|s| s.to_string()), 0);
-            let selected = editor
-                .preset_choices()
-                .find(|(portable, name)| {
-                    if *portable {
-                        editor.source == **name
-                    } else {
-                        editor.source == local_name(name)
-                    }
-                })
-                .map(|(p, n)| (p, n.clone()));
+            graph::init(h);
+            let selected = editor.active_key();
             if let Some((false, name)) = &selected {
                 text(h, 229, name);
             }
@@ -970,16 +1210,33 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: usize, l: isize) -> isize
                 for id in [208, 219, 220, 229] {
                     enable(h, id, false);
                 }
-                text(h, 224, presets::RECOVERY_MESSAGE);
+                if editor.lib.is_output() {
+                    enable(h, 227, false);
+                    SetWindowTextW(h, wide("G321 출력 모드 · 관리자").as_ptr());
+                    text(h, 201, "출력 모드 · 현재 G321 출력을 확인하는 중입니다.");
+                    text(
+                        h,
+                        224,
+                        "가져온 편집값은 아직 적용하지 않았습니다. 적용 버튼을 누르거나 프리셋을 선택하세요.",
+                    );
+                } else {
+                    text(h, 224, presets::RECOVERY_MESSAGE);
+                }
             } else if let Some(w) = editor.lib.warnings.first() {
                 text(h, 224, &format!("일부 프리셋 제외: {w}"));
             }
             editor.render(h);
-            enable(h, 225, false);
+            editor.output_button(h);
             editor.notice = device_notice::Registration::new(h);
-            update_icon(h, tray::Battery::Unknown);
+            if editor.target.is_none() {
+                update_icon(h, tray::Battery::Unknown);
+            }
             editor.refresh(h);
             SetTimer(h, POLL, 120000, None);
+            1
+        }
+        WM_TIMER if w == OUTPUT => {
+            editor.output_tick(h);
             1
         }
         WM_TIMER if w == POLL => {
@@ -1003,6 +1260,17 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: usize, l: isize) -> isize
             editor.health(h);
             1
         }
+        WM_VSCROLL if l != 0 => {
+            let id = GetDlgCtrlID(l as HWND);
+            if (graph::FIRST_SLIDER..graph::FIRST_SLIDER + MAX_FILTERS as i32).contains(&id)
+                && GetDlgItem(h, id) == l as HWND
+                && let Err(err) = editor.slider(h, (id - graph::FIRST_SLIDER) as usize)
+            {
+                graph::layout(h, &editor.working, editor.advanced);
+                text(h, 224, &err);
+            }
+            1
+        }
         WM_DRAWITEM if w == 204 => {
             graph::draw(
                 &*(l as *const DRAWITEMSTRUCT),
@@ -1019,7 +1287,8 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: usize, l: isize) -> isize
         }
         WM_CLOSE | WM_COMMAND => {
             if editor.can_discard(h, true) {
-                for timer in [POLL, PREVIEW, RECONNECT, RETRY, POLL_READY] {
+                editor.writing = None;
+                for timer in [POLL, PREVIEW, RECONNECT, RETRY, POLL_READY, OUTPUT] {
                     KillTimer(h, timer);
                 }
                 editor.pending = None;
@@ -1034,8 +1303,25 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: usize, l: isize) -> isize
 fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        if InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_BAR_CLASSES,
+        }) == 0
+        {
+            MessageBoxW(
+                null_mut(),
+                wide("이퀄라이저 슬라이더를 준비할 수 없습니다.").as_ptr(),
+                wide("G321 Control").as_ptr(),
+                MB_ICONERROR,
+            );
+            return;
+        }
         let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let result = Library::open().and_then(|lib| {
+        let result = output_session::startup().and_then(|start| {
+            let (target, lib) = match start {
+                Some((target, initial)) => (Some(target), Library::open_output(initial)?),
+                None => (None, Library::open()?),
+            };
             let plan = lib.current.plan(48000).map_err(|e| e.to_string())?;
             let editor = RefCell::new(Editor {
                 working: lib.current.clone(),
@@ -1044,8 +1330,12 @@ fn main() {
                 invalid: false,
                 endpoint: None,
                 notice: None,
+                target,
+                launching: None,
+                writing: None,
                 lib,
                 selected: 0,
+                advanced: false,
                 plan,
                 pending: None,
             });

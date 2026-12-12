@@ -43,7 +43,17 @@ fn load_database(path: &Path) -> Database {
     };
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Database::default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // GUI first run only. Leave the shared Settings / APO defaults intact.
+            return Database {
+                current: Settings {
+                    bands: Vec::new(),
+                    preamp: Preamp::Manual(0.),
+                    ..Settings::default()
+                },
+                ..Database::default()
+            };
+        }
         Err(_) => return db,
     };
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
@@ -85,18 +95,44 @@ pub struct Library {
     pub warnings: Vec<String>,
     folders: Vec<PathBuf>,
     dir: PathBuf,
-    _lock: File,
+    lock: Option<File>,
 }
 impl Library {
     pub fn open() -> Result<Self, String> {
         let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LocalAppData 없음")?)
             .join("G321 Control");
+        Self::open_at(dir, Self::bundle()?)
+    }
+    fn bundle() -> Result<PathBuf, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let bundled = exe
+        Ok(exe
             .parent()
             .ok_or("실행 파일 경로를 확인할 수 없습니다.")?
-            .join("preset");
-        Self::open_at(dir, bundled)
+            .join("preset"))
+    }
+    // The output-only process never opens the caller's data directory or
+    // loads the profile store. Scans are confined to the installed bundle.
+    pub fn open_output(initial: Settings) -> Result<Self, String> {
+        Self::output_at(initial, Self::bundle()?)
+    }
+    fn output_at(initial: Settings, bundled: PathBuf) -> Result<Self, String> {
+        initial.validate()?;
+        let mut lib = Self {
+            current: initial,
+            saved: false,
+            read_only: true,
+            named: BTreeMap::new(),
+            portable: BTreeMap::new(),
+            warnings: Vec::new(),
+            folders: vec![bundled],
+            dir: PathBuf::new(),
+            lock: None,
+        };
+        lib.refresh_portable()?;
+        Ok(lib)
+    }
+    pub fn is_output(&self) -> bool {
+        self.lock.is_none()
     }
     fn open_at(dir: PathBuf, bundled: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -125,7 +161,7 @@ impl Library {
             saved: db.saved,
             read_only: db.read_only,
             dir,
-            _lock: lock,
+            lock: Some(lock),
         };
         library.refresh_portable()?;
         Ok(library)
@@ -136,7 +172,8 @@ impl Library {
     pub fn refresh_portable(&mut self) -> Result<Vec<String>, String> {
         let (presets, mut warnings) = scan_folders(&self.folders);
         // Offer a writable drop folder even when installed in Program Files.
-        if let Some(user) = self.folders.last()
+        if !self.is_output()
+            && let Some(user) = self.folders.last()
             && let Err(e) = fs::create_dir_all(user)
         {
             warnings.push(format!("{}: {e}", user.display()));
@@ -145,7 +182,28 @@ impl Library {
         self.warnings = warnings.clone();
         Ok(warnings)
     }
+    pub fn check_import(&self, path: &Path) -> Result<(), String> {
+        #[cfg(windows)]
+        if self.is_output() {
+            use std::path::{Component, Prefix};
+            let disk = |p: &Path| {
+                matches!(p.components().next(), Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+            };
+            if !disk(path) || !disk(&fs::canonicalize(path).map_err(|e| e.to_string())?) {
+                return Err("출력 적용 창에서는 로컬 파일만 가져올 수 있습니다.".into());
+            }
+        }
+        let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("파일 바로 가기나 폴더 대신 프리셋 파일을 선택하세요.".into());
+        }
+        Ok(())
+    }
     pub fn export(&self, path: &Path, settings: &Settings) -> Result<(), String> {
+        if self.is_output() {
+            return Err("출력 적용 창에서는 파일을 내보낼 수 없습니다.".into());
+        }
         // Match only our directory. Resolve .., short directory names and
         // junctions even on first run when the target file doesn't exist yet.
         let name = path
@@ -173,7 +231,7 @@ impl Library {
         save_json(path, settings)
     }
     pub fn save(&self) -> Result<(), String> {
-        if self.read_only {
+        if self.read_only || self.is_output() {
             return Err(RECOVERY_MESSAGE.into());
         }
         let bytes =
@@ -559,6 +617,10 @@ mod tests {
         let local = t.0.join("local");
         let lib = Library::open_at(local.clone(), t.0.join("bundle")).unwrap();
         assert!(!lib.saved && !lib.read_only);
+        assert_eq!(
+            serde_json::to_value(&lib.current).unwrap(),
+            serde_json::to_value(Settings::decode(SHIPPED[0].1).unwrap()).unwrap()
+        );
         for name in [
             "presets.json",
             "PRESETS.JSON",
@@ -640,5 +702,24 @@ mod tests {
         assert!(load_autoeq(&file).unwrap_err().contains("64 KiB"));
         let input = filter.repeat(MAX_FILTERS + 1) + "invalid\n";
         assert!(import(&input).unwrap_err().starts_with("11행"));
+    }
+
+    #[test]
+    fn output_only_never_creates_a_profile_or_writes_to_disk() {
+        let t = Temp::new();
+        let initial = Settings {
+            bypass: true,
+            ..Settings::default()
+        };
+        let mut lib = Library::output_at(initial, t.0.join("missing")).unwrap();
+        assert!(lib.is_output() && lib.read_only && !lib.saved);
+        assert!(lib.current.bypass && lib.named.is_empty());
+        assert_eq!(lib.folders.len(), 1);
+        assert!(lib.check_import(&t.0).is_err());
+        assert_eq!(lib.portable.len(), SHIPPED.len());
+        lib.refresh_portable().unwrap();
+        assert!(lib.save().is_err());
+        assert!(lib.export(&t.0.join("backup.json"), &lib.current).is_err());
+        assert_eq!(fs::read_dir(&t.0).unwrap().count(), 0);
     }
 }

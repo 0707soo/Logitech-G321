@@ -31,9 +31,13 @@ function Test-PackageMocks {
     $failAdd=$false
     $removeMode='ok'
     $restartAdd=$false
+    $memberChecks=[Collections.Generic.List[string]]::new()
+    function Assert-CatalogMembers([string]$Catalog,[string[]]$Members){
+        foreach($member in $Members){$memberChecks.Add($member)}
+    }
     $catalogs=@('NotSigned','NotSigned')
     function Get-AuthenticodeSignature([string]$LiteralPath){
-        $i=if($LiteralPath -like '*g321peq.cat'){0}else{1}
+        $i=if($LiteralPath -like '*g321peq*.cat'){0}else{1}
         [pscustomobject]@{Status=$catalogs[$i]}
     }
     function Get-Published([string]$Inf){
@@ -60,6 +64,16 @@ function Test-PackageMocks {
         catch{if($_.Exception.Message -like $Pattern){return};throw}
         throw "Expected failure: $Pattern"
     }
+    foreach($build in @(19044,19046,22000,22631,26101,26201,26300,28000)){
+        Expect-Failure {Select-PackageProfile $build 'AMD64' 'Client' $true} 'Unsupported Windows build*'
+    }
+    Expect-Failure {Select-PackageProfile 26100 'ARM64' 'Client' $true} 'Requires*'
+    Expect-Failure {Select-PackageProfile 26100 'AMD64' 'Server' $true} 'Requires*'
+    Expect-Failure {Select-PackageProfile 26100 'AMD64' 'Client' $false} 'Requires*'
+    foreach($build in @(19045,26100,26200)){
+        $expectedFamily=if($build -eq 19045){'Win10'}else{'Win11'}
+        if((Select-PackageProfile $build 'AMD64' 'Client' $true).Family -ne $expectedFamily){throw 'OS selection failed'}
+    }
     Assert-UnsignedRehearsal
     Expect-Failure {Assert-InstallCatalogs} 'Trusted signed catalog required:*'
     $catalogs[1]='Valid'
@@ -68,10 +82,17 @@ function Test-PackageMocks {
     Expect-Failure {Assert-UnsignedRehearsal} 'Unsigned rehearsal requires*'
     Assert-InstallCatalogs
     if($actions.Count){throw 'Signing checks invoked PnP.'}
+    if(($memberChecks -join '|') -ne (@($infs[0],$dll,$infs[1]) -join '|')){throw 'Incomplete checks for selected driver pair'}
+    $store[$otherInfs[0]]='oem91.inf'
+    Expect-Failure {Remove-Pair} 'Driver package for another Windows family*'
+    Expect-Failure {Install-Pair} 'Driver package for another Windows family*'
+    if($actions.Count){throw 'Cross-family changes attempted'}
+    $store.Clear()
     if(Install-Pair){throw 'Unexpected restart.'}
     Remove-Pair
     Remove-Pair
-    if($store.Count -or ($actions -join '|') -ne 'add g321peq.inf|add g321extension.inf|remove oem93.inf|remove oem92.inf'){throw 'Install/remove order mismatch'}
+    $order='add '+[IO.Path]::GetFileName($infs[0])+'|add '+[IO.Path]::GetFileName($infs[1])+'|remove oem93.inf|remove oem92.inf'
+    if($store.Count -or ($actions -join '|') -ne $order){throw 'Install/remove order mismatch'}
     foreach($badHash in $infs){
         $actions.Clear()
         $store[$infs[0]]='oem92.inf'
@@ -101,13 +122,33 @@ function Test-PackageMocks {
     $removeMode='fail'
     Expect-Failure {Install-Pair} 'Install failed:*injected PnP failure*Rollback incomplete:*injected delete failure*'
     if($store.Count -ne 2){throw 'Failed rollback detached the dependent component'}
-    'PASS: mock signature guards, paired preflight, ordering, restart and rollback ownership/errors.'
+    $store.Clear()
+    $failAdd=$false
+    $removeMode='ok'
+    $failPublish=$true
+    function Publish-Application {if($failPublish){throw 'injected file failure'}}
+    $store[$infs[0]]='oem92.inf'
+    $snapshot=Get-PackageState
+    Expect-Failure {Invoke-InstallTransaction $snapshot} 'injected file failure'
+    if($store.Count -ne 1 -or !$store[$infs[0]]){throw 'Application rollback changed existing component'}
+    $failPublish=$false
+    if((Invoke-InstallTransaction $snapshot) -or $store.Count -ne 2){throw 'Application handoff failed'}
+    "PASS: $($selectedProfile.Family) platform, INF identity, mock trust, dependency order, restart and app/driver rollback."
 }
-Test-PackageMocks
+$trusted=Join-Path $project 'package'
+foreach($platform in $Profiles){
+    Set-DriverProfile $platform $trusted
+    Assert-DriverIdentity $platform $trusted
+    Test-PackageMocks
+}
 if($MockOnly){return}
 $user=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if($user.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Use a non-elevated PowerShell for rehearsal.'}
-$packageInfs=@((Join-Path $Package 'component/g321peq.inf'),(Join-Path $Package 'extension/g321extension.inf'))
+$os=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+$native=(Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment').PROCESSOR_ARCHITECTURE
+$chosen=Select-PackageProfile ([int]$os.CurrentBuildNumber) $native $os.InstallationType ([Environment]::Is64BitProcess)
+Set-DriverProfile $chosen $trusted
+$packageInfs=@((Join-Path $Package $chosen.Component),(Join-Path $Package $chosen.Extension))
 Assert-UnsignedRehearsal $packageInfs
 for($i=0;$i -lt 2;$i++){
     if((Get-FileHash -LiteralPath $packageInfs[$i]).Hash -ne (Get-FileHash -LiteralPath $infs[$i]).Hash){

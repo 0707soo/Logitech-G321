@@ -1,4 +1,13 @@
+use super::output_session::{self, Target};
 use g321_settings::{ENDPOINT_KEY, SETTINGS_PID, Settings};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+    },
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
         Foundation::{E_ACCESSDENIED, E_INVALIDARG, PROPERTYKEY, STG_E_ACCESSDENIED},
@@ -7,7 +16,7 @@ use windows::{
             Com::{StructuredStorage::*, *},
             Variant::{VT_EMPTY, VT_LPWSTR},
         },
-        UI::Shell::PropertiesSystem::IPropertyStore,
+        UI::Shell::{PropertiesSystem::IPropertyStore, SHStrDupW},
     },
     core::*,
 };
@@ -43,6 +52,14 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn registered(&self) -> bool {
+        matches!(self.access, Access::ReadOnly | Access::Writable)
+    }
+
     pub fn writable(&self) -> bool {
         self.access == Access::Writable
     }
@@ -51,11 +68,11 @@ impl Endpoint {
         match self.access {
             Access::Unregistered => "G321 재생 장치 · APO 미등록 · 이 PC에서만 편집할 수 있습니다.",
             Access::ReadOnly => {
-                "G321 APO 등록됨 · 읽기 전용 · 출력 저장에는 관리자 권한이 필요합니다."
+                "G321 APO 등록됨 · 읽기 전용 · 출력 모드에서 프리셋을 적용할 수 있습니다."
             }
             Access::Unavailable => "G321 APO 등록됨 · 출력 설정 또는 쓰기 권한 확인 불가",
             Access::Writable => {
-                "G321 APO 등록됨 · 실제 소리에 EQ가 적용됐는지는 확인할 수 없습니다."
+                "G321 APO 등록됨 · 출력 설정을 쓸 수 있습니다. 실제 소리는 확인할 수 없습니다."
             }
         }
     }
@@ -96,9 +113,10 @@ fn probe_access(device: &IMMDevice) -> Access {
 
 fn string(store: &IPropertyStore, key: &PROPERTYKEY) -> Result<Option<String>> {
     unsafe {
-        let mut value = store.GetValue(key)?;
+        // GetValue returns an owning PROPVARIANT; windows-rs clears it on drop.
+        let value = store.GetValue(key)?;
         let inner = &*value.Anonymous.Anonymous;
-        let result = match inner.vt {
+        match inner.vt {
             VT_EMPTY => Ok(None),
             VT_LPWSTR if !inner.Anonymous.pwszVal.is_null() => inner
                 .Anonymous
@@ -107,9 +125,21 @@ fn string(store: &IPropertyStore, key: &PROPERTYKEY) -> Result<Option<String>> {
                 .map(Some)
                 .map_err(Into::into),
             _ => Err(E_INVALIDARG.into()),
-        };
-        PropVariantClear(&mut value)?;
-        result
+        }
+    }
+}
+
+fn set_text(store: &IPropertyStore, text: &str) -> Result<()> {
+    // PROPVARIANT::drop calls PropVariantClear, which owns the VT_LPWSTR
+    // allocation. SHStrDupW uses CoTaskMemAlloc, not the Rust Vec allocator.
+    // PROPVARIANT::from(&str) would produce VT_BSTR, the wrong property type.
+    let data = super::wide(text);
+    unsafe {
+        let mut value = PROPVARIANT::default();
+        let inner = &mut *value.Anonymous.Anonymous;
+        inner.Anonymous.pwszVal = SHStrDupW(PCWSTR(data.as_ptr()))?;
+        inner.vt = VT_LPWSTR;
+        store.SetValue(&SETTINGS, &value)
     }
 }
 
@@ -142,6 +172,15 @@ fn render_guid(id: &str) -> std::result::Result<&str, String> {
     Ok(guid)
 }
 
+pub fn valid_render(id: &str) -> bool {
+    render_guid(id).is_ok()
+}
+
+fn own_effect(clsid: &str) -> bool {
+    clsid.eq_ignore_ascii_case("{D22C0B6A-CBAA-4E95-AB97-1132A464B491}")
+        || clsid.eq_ignore_ascii_case("{397317F1-6AF3-4D20-86E7-D52903C60B1A}")
+}
+
 fn registry_binding(guid: &str) -> std::result::Result<bool, String> {
     let path = super::wide(&format!(
         r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\{guid}\FxProperties"
@@ -161,10 +200,9 @@ fn registry_binding(guid: &str) -> std::result::Result<bool, String> {
         )
     };
     match rc {
-        0 => Ok(String::from_utf16_lossy(
+        0 => Ok(own_effect(&String::from_utf16_lossy(
             &buf[..buf.iter().position(|v| *v == 0).unwrap_or(buf.len())],
-        )
-        .eq_ignore_ascii_case("{D22C0B6A-CBAA-4E95-AB97-1132A464B491}")),
+        ))),
         2 | 3 => Ok(false),
         _ => Err(format!("효과 등록값 조회 오류 {rc}")),
     }
@@ -243,11 +281,23 @@ fn check_target(
     expected.compare_snapshot(target.snapshot.as_deref(), confirmed)
 }
 
-pub fn publish_to(
+fn publish_to(
+    target_session: &Target,
     expected: &Endpoint,
     settings: &Settings,
     confirmed: bool,
+    cancelled: &AtomicBool,
 ) -> std::result::Result<Endpoint, String> {
+    let check_session = || {
+        if output_session::testing()
+            || !target_session.matches(&expected.id)
+            || cancelled.load(Ordering::Acquire)
+        {
+            return Err("출력 모드의 대상 장치 또는 상태가 바뀌었습니다.");
+        }
+        Ok(())
+    };
+    check_session()?;
     settings.validate()?;
     let text = serde_json::to_string(settings).map_err(|e| e.to_string())?;
     // Reject anything the APO would not be able to reload.
@@ -271,16 +321,12 @@ pub fn publish_to(
         let latest = string(&store, &SETTINGS)
             .map_err(|e| format!("기존 출력 설정을 다시 읽지 못해 저장하지 않았습니다. ({e})"))?;
         expected.compare_snapshot(latest.as_deref(), confirmed)?;
-        let mut data = super::wide(&text);
-        // SetValue copies the borrowed string; it remains live through the call.
-        let mut v = PROPVARIANT::default();
-        let inner = &mut *v.Anonymous.Anonymous;
-        inner.vt = VT_LPWSTR;
-        inner.Anonymous.pwszVal = PWSTR(data.as_mut_ptr());
+        check_session()?;
+        set_text(&store, &text).map_err(|e| format!("출력 설정 저장 실패 ({e})"))?;
+        check_session()?;
         store
-            .SetValue(&SETTINGS, &v)
-            .and_then(|()| store.Commit())
-            .map_err(|e| format!("출력 설정 저장 실패 ({e})"))?;
+            .Commit()
+            .map_err(|e| format!("출력 설정을 확인할 수 없습니다. ({e})"))?;
         drop(store);
         let read = device
             .OpenPropertyStore(STGM_READ)
@@ -295,9 +341,111 @@ pub fn publish_to(
     }
 }
 
+/// Single in-flight write with one optional newer user selection. No retry on
+/// failure, timeout, changed device, or window close. The worker owns its COM apartment.
+pub struct PendingWrite {
+    rx: Receiver<std::result::Result<Endpoint, String>>,
+    cancelled: Arc<AtomicBool>,
+    started: Instant,
+    pub next: Option<Settings>,
+}
+
+impl PendingWrite {
+    pub fn start(
+        session: Target,
+        expected: Endpoint,
+        settings: Settings,
+        confirmed: bool,
+    ) -> std::result::Result<Self, String> {
+        let (tx, rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                let result = if init.is_ok() {
+                    let write = publish_to(&session, &expected, &settings, confirmed, &stop);
+                    unsafe { CoUninitialize() };
+                    write
+                } else {
+                    Err("출력 설정에 필요한 오디오 기능을 시작할 수 없습니다.".into())
+                };
+                let _ = tx.send(result);
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            rx,
+            cancelled,
+            started: Instant::now(),
+            next: None,
+        })
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.next = None;
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn poll(&mut self) -> Option<std::result::Result<Endpoint, String>> {
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err("출력 설정 요청이 중단되었습니다.".into()))
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+        }
+    }
+
+    pub fn expired(&self) -> bool {
+        self.started.elapsed() >= Duration::from_secs(5)
+    }
+}
+
+impl Drop for PendingWrite {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_lpwstr_survives_repeated_memory_store_roundtrips() -> Result<()> {
+        use windows::Win32::UI::Shell::PropertiesSystem::PSCreateMemoryPropertyStore;
+
+        // No IMMDevice, registry binding or real audio endpoint is accessed.
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+            let result = (|| -> Result<()> {
+                let mut raw = std::ptr::null_mut();
+                PSCreateMemoryPropertyStore(&IPropertyStore::IID, &mut raw)?;
+                let store = IPropertyStore::from_raw(raw);
+                for index in 0..128 {
+                    let text = format!("{{\"test\":\"출력 설정 {index}\"}}");
+                    set_text(&store, &text)?;
+                    // Setter's PROPVARIANT and original UTF-16 Vec have dropped.
+                    store.Commit()?;
+                    assert_eq!(string(&store, &SETTINGS)?.as_deref(), Some(text.as_str()));
+                }
+                Ok(())
+            })();
+            CoUninitialize();
+            result
+        }
+    }
+
+    #[test]
+    fn recognizes_only_the_two_supported_effects() {
+        assert!(own_effect("{d22c0b6a-cbaa-4e95-ab97-1132a464b491}"));
+        assert!(own_effect("{397317F1-6AF3-4D20-86E7-D52903C60B1A}"));
+        assert!(!own_effect("{397317F1-6AF3-4D20-86E7-D52903C60B1B}"));
+    }
 
     #[test]
     fn parent_and_render_id_are_exact() {

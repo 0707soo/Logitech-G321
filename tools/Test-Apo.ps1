@@ -1,4 +1,11 @@
-param([Parameter(Mandatory)][guid]$Endpoint,[switch]$Benchmark,[string]$Dll)
+[CmdletBinding(DefaultParameterSetName='Device')]
+param(
+    [Parameter(Mandatory,ParameterSetName='Device')][guid]$Endpoint,
+    [Parameter(ParameterSetName='Device')][switch]$Benchmark,
+    [Parameter(Mandatory,ParameterSetName='Private')][switch]$PrivateOnly,
+    [switch]$Win11,
+    [string]$Dll
+)
 $ErrorActionPreference='Stop'
 $project=Split-Path $PSScriptRoot
 if(!$Dll){$Dll=Join-Path $project 'target/release/g321_apo.dll'}
@@ -14,7 +21,9 @@ try {
     if ($LASTEXITCODE -ne 0) {throw 'Test host build failed.'}
     $extra=@()
     if($Benchmark){$extra=@('--benchmark')}
-    & ./Test-Apo.exe $Dll $Endpoint.ToString('B') @extra
+    if($Win11){$extra+=@('--win11')}
+    $mode=if($PrivateOnly){'--private'}else{$Endpoint.ToString('B')}
+    & ./Test-Apo.exe $Dll $mode @extra
     if ($LASTEXITCODE -ne 0) {throw 'Endpoint isolation test failed.'}
 } finally { Pop-Location; Remove-Item -LiteralPath $scratch.FullName -Recurse -Force }
 

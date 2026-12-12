@@ -65,6 +65,11 @@ function Control([int]$id){
 function Label([int]$id){$s=[Text.StringBuilder]::new(512);[void][G321Dialog]::Read((Control $id),13,[intptr]512,$s);$s.ToString()}
 function Edit([int]$id,[string]$s){[void][G321Dialog]::Write((Control $id),12,[intptr]0,$s)}
 function Click([int]$id){[void][G321Dialog]::SendMessage((Control $id),245,[intptr]0,[intptr]0)}
+function Slide([int]$id,[int]$position){
+    # TBM_SETPOS + WM_VSCROLL emulate changing one native vertical trackbar.
+    [void][G321Dialog]::SendMessage((Control $id),0x405,[intptr]1,[intptr]$position)
+    [void][G321Dialog]::SendMessage($h,0x115,[intptr]5,(Control $id))
+}
 function Count-Bands{[G321Dialog]::SendMessage((Control 209),326,[intptr]0,[intptr]0).ToInt32()}
 function Assert($ok,$msg){if(!$ok){throw $msg}}
 function Wait-For([scriptblock]$condition,[string]$reason){
@@ -94,10 +99,10 @@ function Choose-Preset([string]$name){
     for($i=0;$i -lt $n;$i++){
         $s=[Text.StringBuilder]::new(512)
         [void][G321Dialog]::Read((Control 217),393,[intptr]$i,$s)
-        if($s.ToString().EndsWith(" / $name") -or $s.ToString() -eq "내 프리셋 · $name"){
+        if($s.ToString() -eq $name -or $s.ToString().EndsWith(" / $name") -or $s.ToString() -eq "내 프리셋 · $name"){
             [void][G321Dialog]::SendMessage((Control 217),390,[intptr]$i,[intptr]0)
             [void][G321Dialog]::SendMessage($h,273,[intptr]((1 -shl 16) -bor 217),(Control 217))
-            Click 218
+            Assert ((Label 231).Contains($name)) "Single selection did not load $name"
             return
         }
     }
@@ -141,7 +146,9 @@ function Capture-Graph([string]$name){
             }
             if($points.Count -gt $start){$rows++}
         }
-        [pscustomobject]@{Rows=$rows;Trace=($points -join ',');Span=($right-$left);Width=$bmp.Width}
+        $graph=[G321Dialog+Rect]::new()
+        Assert ([G321Dialog]::GetWindowRect((Control 204),[ref]$graph)) 'Graph size unavailable'
+        [pscustomobject]@{Rows=$rows;Trace=($points -join ',');Span=($right-$left);Width=($graph.right-$graph.left)}
     }finally{$bmp.Dispose()}
 }
 function Launch([string]$profileRoot=$temp.FullName) {
@@ -151,6 +158,9 @@ function Launch([string]$profileRoot=$temp.FullName) {
     $start.UseShellExecute=$false
     $start.WindowStyle='Normal'
     $start.EnvironmentVariables['LOCALAPPDATA']=$profileRoot
+    # Keep device queries enabled, but never request a live endpoint write
+    # or an elevated application window during this offline regression.
+    $start.EnvironmentVariables['G321_TEST_NO_PUBLISH']='1'
     $script:h=[intptr]0
     $script:app=[Diagnostics.Process]::Start($start)
     for($i=0;$i -lt 100;$i++){
@@ -205,9 +215,18 @@ try{
         default {Assert ($disconnected -or $unregistered) "Expected disconnected or unregistered G321, got $status"}
     }
     Assert (![G321Dialog]::IsWindowEnabled((Control 225))) 'Publish enabled without APO'
-    Assert ((Count-Bands) -eq 5) 'Expected Presence + Treble preset'
-    Assert ((Label 222) -eq 'Presence + Treble') 'Unexpected Presence + Treble button label'
-    Assert ((Label 213) -eq '피크 (Peak)') 'Filter type label mismatches engine'
+    Assert ((Count-Bands) -eq 0 -and (Label 231) -like '*Default*') 'First run not neutral'
+    foreach($removed in @(218,222,223)){
+        Assert ([G321Dialog]::GetDlgItem($h,$removed) -eq [intptr]0) "Redundant preset button $removed"
+    }
+    Assert ((Label 224) -notlike '*편집기에*') 'Startup triggered a preset load'
+    Assert (![G321Dialog]::IsWindowVisible((Control 213))) 'Advanced controls visible on startup'
+    $hz=@('60 Hz','150 Hz','400 Hz','1 kHz','2.4 kHz','15 kHz')
+    for($i=0;$i -lt 6;$i++){
+        Assert ([G321Dialog]::IsWindowVisible((Control (241+$i)))) "Band $i missing"
+        Assert ((Label (251+$i)) -eq $hz[$i] -and (Label (261+$i)) -eq '0 dB') "Initial slider $i mislabeled"
+    }
+    Assert (![G321Dialog]::IsWindowVisible((Control 247))) 'Unexpected extra band'
     if($MeasureIdle){
         # Include a full 120-second refresh cycle, after startup and before any edits.
         $app.Refresh()
@@ -236,9 +255,23 @@ try{
     }
     Assert ((Db-Stamp) -eq 'absent') 'Unexpected save on startup'
     Test-Minimize
+    Slide 245 21
+    Assert ((Count-Bands) -eq 6 -and (Label 265) -eq '+1.5 dB') 'Slider failed to materialize a six-band draft'
+    Assert ((Db-Stamp) -eq 'absent') 'Slider unexpectedly saved a preset'
+    Click 234
+    Assert ([G321Dialog]::IsWindowVisible((Control 213)) -and ![G321Dialog]::IsWindowVisible((Control 241))) 'Advanced view failed'
+    Assert ((Label 214) -eq '2400' -and (Label 215) -eq '1.5') 'Advanced view lost the chosen band'
+    Click 234
+    Click 233
+    Assert ((Count-Bands) -eq 0 -and (Label 265) -eq '0 dB') 'Flat preset restore lost neutrality'
     foreach($name in @('Bass Boost','Talking','Gaming')){
         Choose-Preset $name
         Assert ((Count-Bands) -eq 5) "Expected five filters: $name"
+        Assert (![G321Dialog]::IsWindowVisible((Control 246))) 'An imported band set was replaced'
+        if($disconnected){
+            Assert (![G321Dialog]::IsWindowEnabled((Control 225))) 'Applied a preset with no device'
+            Assert ((Label 224) -like '*편집기에*' -or (Label 232) -like '*확인 불가*') 'Offline status missing'
+        }
         # BM_GETCHECK on the automatic preamp checkbox.
         Assert ([G321Dialog]::SendMessage((Control 206),240,[intptr]0,[intptr]0).ToInt32() -eq 1) "Expected automatic preamp: $name"
     }
@@ -248,11 +281,19 @@ try{
     $fixture.bands[0].hz=444
     $fixture | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $fixtureDir 'offline-smoke.json')
     Click 228
+    Assert ((Label 224) -like '*파일 프리셋*' -and (Label 231) -like '*Default*') 'Rescan caused a preset load'
+    Assert ((Db-Stamp) -eq 'absent') 'Rescan changed the PC database'
     Choose-Preset 'offline-smoke'
     Assert ((Label 214) -eq '444') 'New JSON was not loaded after rescanning'
     Choose-Preset 'Presence + Treble'
     Assert ((Label 231) -like '*Presence + Treble*') 'Active preset name missing'
     Assert ((Db-Stamp) -eq 'absent') 'Loading a preset wrote the PC database'
+    Assert ((Label 251) -eq '250 Hz' -and (Label 255) -eq '8 kHz') 'Legacy frequency labels changed'
+    Slide 241 19
+    Assert ((Label 215) -eq '2.5' -and (Label 216) -eq '0.9' -and (Count-Bands) -eq 5) 'Slider replaced an existing parametric curve'
+    Click 233
+    Click 234
+    Assert ((Label 213) -eq '피크 (Peak)') 'Filter type label mismatches engine'
     $curve=Read-Graph 'curve'
     Edit 215 '9'
     # Change Peak -> LowPass -> Peak without waiting for the preview timer.
@@ -306,8 +347,7 @@ try{
     $db=Get-Content -Raw -Encoding UTF8 -LiteralPath $dbPath | ConvertFrom-Json
     Assert ($db[1].'GUI 시험'.bands[0].hz -eq 330 -and $db[1].'GUI 복사'.bands[0].hz -eq 555) 'Save as overwrote original'
     $saved=Db-Stamp
-    Assert ((Label 223) -eq 'Default') 'Unexpected default preset button label'
-    Click 223
+    Choose-Preset 'Default'
     Assert ((Count-Bands) -eq 0) 'Reset failed'
     Choose-Preset 'GUI 시험'
     Assert ((Count-Bands) -eq 5 -and (Label 214) -eq '330') 'Preset load failed'
@@ -347,7 +387,7 @@ try{
         Assert ((Get-FileHash -LiteralPath (Join-Path $fixtureDir ($name+'.json'))).Hash -eq $original) "Changed stock file: $name"
     }
     "Graph pixel rows: EQ=$($curve.Rows) bypass=$($flat.Rows). Capture: $temp"
-    "PASS | $battery | $status | live EQ, restore, explicit save, custom presets, restart, legacy"
+    "PASS | $battery | $status | graphic EQ, single list load, advanced, restore, explicit save, custom presets, restart, legacy"
 }finally{
     # On assertion failure, clean up only our isolated test process without masking the error.
     if($app -and !$app.HasExited){$app.Kill();$app.WaitForExit()}

@@ -1,74 +1,79 @@
-# G321용 Windows APO 패키지
+# G321 Control 설치 패키지
 
-이 문서는 별도로 빌드하고 서명하는 APO 개발 패키지에만 해당한다. GitHub Releases의 휴대용 시험판에는 APO와 설치 스크립트가 없다. 대상은 Windows 10 22H2 x64(빌드 19045)의 G321 USB 헤드폰 출력이다. ZIP 안의 component는 SoftwareComponent INF·CAT·DLL, extension은 Extension INF·CAT이다. Windows가 기본 USB Audio 드라이버를 계속 사용한다. G321 하드웨어 EQ는 미확인이다.
+이 문서는 Windows 오디오 효과(APO)와 앱을 함께 설치하는 패키지용이다. **휴대용 시험판에는 설치 프로그램과 APO가 없다.** 서명되지 않은 개발용 ZIP으로는 드라이버를 설치할 수 없다.
 
-## 설치 전 확인
+## 설치 대상
 
-APO 패키지의 압축을 풀고, 그 폴더에서 x64 Windows PowerShell로 아래 명령을 실행한다. 이 명령은 설치하지 않는다.
+| x64 클라이언트 | 빌드 | 설치할 구성 요소 | 패키지 안의 드라이버 폴더 |
+| --- | --- | --- | --- |
+| Windows 10 22H2 | 19045 | `SoftwareComponent` | `component`, `extension` |
+| Windows 11 24H2 · 25H2 | 26100 · 26200 | `AudioProcessingObject` | `win11/component`, `win11/extension` |
 
-```powershell
-.\Manage-G321.ps1 -Action Plan | Format-List
-```
+표는 설치 프로그램이 선택할 수 있는 대상이다. 실제 서명 패키지와 G321으로 설치·재생·제거를 확인한 목록은 아니다. Windows 11 26H2(26300)는 [Inf2Cat의 공식 대상 목록](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/inf2cat)에서 해당 x64 식별자를 확인하지 못해 제외했다. 그 밖의 빌드, Windows Server, ARM64 및 32비트 PowerShell에서도 설치를 중단한다.
 
-`Plan`은 G321 재생 장치 ID, 기존 Microsoft 오디오 효과, 카탈로그 두 개의 서명 상태를 표시한다. 실측한 기본 효과 체인과 값·형식이 다르거나 기존 사용자 FX 그룹이 있으면 설치를 중단한다. 이 버전은 등록값이 일치하는 Windows 10 시스템을 대상으로 한다. 여러 G321 수신기가 연결되어 있으면 하나만 연결한 상태에서 진행한다. PnP의 등록 단위는 USB 모델과 인터페이스이므로 이후 동일 모델을 연결하면 같은 확장이 매칭될 수 있다.
+G321 LIGHTSPEED USB 수신기를 한 대만 연결한다. Windows 기본 USB Audio 드라이버를 유지하고 `046D:0B39`의 `MI_00` 헤드폰 출력에 오디오 효과를 추가한다. Bluetooth 연결과 헤드셋 내부의 EQ 설정은 지원하지 않는다. 설치 시점에 수신기가 한 대여도 같은 모델을 나중에 연결하면 Windows가 같은 확장을 적용할 수 있다.
 
-기존 MSFX 설정은 그대로 두고 G321 오디오 인터페이스 GLOBAL의 FX 그룹에서 헤드폰 노드에만 연결한다. Microsoft 표시 이름, 효과 제어판, SFX·MFX CLSID와 각각의 기본 모드는 원래 값을 사용한다. 별도 EFX 슬롯과 스트리밍 모드에 G321 PEQ를 넣는다. 장치별 음량, 기본 출력, 마이크, 향상 기능 사용 여부는 설치 관리자가 조절하지 않는다. Windows의 오디오 향상 기능이 꺼져 있으면 이를 결과 기록에 포함한다.
+## 설치와 상태 확인
 
-## 서명 준비
+1. 배포처와 ZIP의 체크섬을 확인하고, 서명된 설치용 ZIP 전체를 한 폴더에 푼다. 기존 G321 Control 창과 트레이 앱도 종료한다.
+2. `Setup-G321.cmd`를 더블클릭한다. `1. 설치 전 확인`에서 Windows 버전, 두 카탈로그의 서명 상태, G321 출력과 기존 Microsoft 효과를 확인한다. 이 단계는 설치하지 않는다.
+3. 다시 실행해 `2. 설치`를 선택한다. 이때 Windows가 요청하는 관리자 권한을 승인한다. 설치 프로그램은 해당 OS의 두 카탈로그와 INF·DLL의 소속을 확인한다. 서명이 없거나 기존 효과 구성이 다르면 중단한다. 실행 정책이나 Windows 보호 설정을 해제하지 않는다.
+4. Windows가 재시작을 요구하면 작업을 저장하고 직접 재시작한 뒤 같은 패키지에서 다시 `2. 설치`를 선택한다. 설치 프로그램이 PC를 자동으로 재시작하지는 않는다.
+5. 시작 메뉴의 `G321 Control`을 일반 사용자로 실행한다. `3. 설치 상태 확인`에서 `PEQ=True`와 기존 Microsoft 효과 두 개를 확인한다. 등록 여부는 실제 재생되는 소리에 EQ가 적용됐다는 증거가 아니다.
 
-1. 배포 리비전과 DriverVer를 확정하고, Windows 10 x64용 Release DLL을 빌드한다. 빌더는 x86_64-pc-windows-msvc 대상과 프로젝트의 target 폴더를 명시한다. 두 INF에 지정한 CLSID·USB ID·ExtensionId를 검토한다. PowerShell 빌더는 각 INF에 InfVerif /u를 실행하고 Inf2Cat /os:10_VB_X64로 카탈로그를 만든다. 두 CAT은 이 시점에 미서명이다. 바이너리나 INF를 수정하면 카탈로그를 다시 만들어야 한다.
-2. Microsoft Hardware Developer Program에 등록하고 Partner Center 조직에 유효한 인증서를 연결한다. 제출물 서명에는 계정·제출 유형이 허용하는 인증서와 SHA-256을 사용한다. 제출 인증서, PnP 카탈로그 신뢰, 보호된 오디오 프로세스에서 허용되는 서명 속성은 별개다. [인증서 요구사항](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/code-signing-reqs)
-3. 보호된 audiodg를 대상으로 하는 component INF는 DLL에 SignatureAttributes.PETrust를 요청한다. 해당 Windows 10 대상의 HLK 오디오·SysFX·장치 설치/제거 및 보호 미디어 관련 기능·시험 요구사항을 Partner Center에서 확인하고 지정된 테스트 환경에서 수행한다. 필요한 경우 Microsoft가 승인한 사전 프로덕션 서명을 사용해 시험한 뒤 HLK 결과와 두 연계 패키지를 제출한다. 일반 Authenticode 서명이나 단순 attestation 결과만으로 PETrust가 부여된다고 판단할 수 없다. 보호 기능 변경이나 테스트 서명 모드를 사용하는 단계는 이 배포 경로에 없다. [서명 방식](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/driver-signing-offerings) · [SignatureAttributes](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/inf-signatureattributes-section)
-4. Microsoft가 반환한 최종 INF·CAT·DLL을 각각 원래의 component/extension 폴더에 배치한다. 반환 후 CAT을 재생성하거나 파일을 수정하면 다시 검증해야 한다. Windows 10용 APO의 클래스는 SoftwareComponent이며 배포 레이블에는 Windows 10 상한을 지정한다. 타사 USB ID가 들어간 공개 배포에는 해당 HWID의 제출·배포 권한도 확인한다. 이 작업에서 계정 등록, 제출, 외부 공개는 수행하지 않았다. [Windows 10 배포](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/deploying-audio-processing-objects)
+앱과 CLI는 `%ProgramFiles%\G321 Control\App`에 설치한다. 이 폴더의 파일은 일반 사용자가 수정할 수 없다. 추가 프리셋은 앱에서 저장하거나 `%LOCALAPPDATA%\G321 Control\preset`에 넣는다. 개인 설정은 설치·제거할 때 지우지 않는다.
 
-서명 도구가 있는 빌드 PC에서 두 카탈로그와 각 파일의 소속을 확인하고 Partner Center의 서명 결과에서 보호 환경 속성도 확인한다. 다음 명령은 패키지 루트 기준이다.
-
-```powershell
-signtool verify /v /kp /c component\g321peq.cat component\g321peq.inf
-signtool verify /v /kp /c component\g321peq.cat component\g321_apo.dll
-signtool verify /v /kp /c extension\g321extension.cat extension\g321extension.inf
-```
-
-### 서명본 다시 묶기
-
-신뢰할 수 있는 소스 체크아웃에서 아래 명령을 실행한다. 원본 미서명 ZIP은 보관하고, 별도 폴더에 압축을 풀어 4단계의 파일만 교체한다. 기존 SHA256SUMS.txt를 남겨 두어야 바뀌지 않아야 할 파일을 대조할 수 있다.
+같은 작업을 패키지 루트의 x64 Windows PowerShell에서 실행할 수도 있다. 필요한 명령 하나만 선택한다. `Install`과 `Remove`에만 관리자 권한이 필요하다.
 
 ```powershell
-.\tools\Build-G321Package.ps1 -SignedPackage <서명본 폴더> -SignTool <signtool.exe 경로>
-.\tools\Test-G321Package.ps1 -Package <새 ZIP을 푼 폴더> -ManifestOnly
+.\Setup-G321.ps1 -Action Plan | Format-List
+.\Setup-G321.ps1 -Action Install
+.\Setup-G321.ps1 -Action Status | Format-List
 ```
 
-빌더는 서명된 두 CAT과 소속 파일을 확인하고 새 체크섬과 ZIP을 만든다. `-ManifestOnly`는 파일 목록과 해시만 검사하며 배포자 신원이나 PETrust를 증명하지 않는다. 파일 검증에는 소스 저장소의 검사 스크립트를 사용한다. ZIP 안의 스크립트를 실행하지 않는다.
+## 제거와 실패 시 조치
 
-`Test-G321Package.ps1 -MockOnly`와 `Test-G321Recovery.ps1 -SelfTest`는 장치와 레지스트리를 건드리지 않는다. 옵션을 생략한 패키지 시험은 서명 전 빌드 전용이며, G321을 연결한 일반 사용자 PowerShell에서만 실행한다. 원본과 같은 INF인지 확인하고 소스 체크아웃의 확장 INF로 임시 HKCU 키를 시험한다. 실제 설치는 호출하지 않는다.
+- **제거**: 프로그램을 종료하고 설치에 사용한 패키지의 `Setup-G321.cmd`에서 `4. 제거`를 선택한다. 관리자 PowerShell에서는 `.\Setup-G321.ps1 -Action Remove`를 사용한다. 수신기를 분리해도 제거할 수 있다. 재시작이 필요한 경우 재시작 후 같은 제거 작업을 다시 실행한다.
+- **다른 버전 설치**: 설치 파일이나 사용자 추가 파일이 섞였다면 먼저 확인한다. 다른 버전의 앱이나 드라이버를 자동으로 덮어쓰지 않는다. 기존 패키지로 제거한 다음 새 버전을 설치한다. Windows 버전 계열을 바꾸기 전에도 먼저 제거한다. 다른 계열의 드라이버가 남아 있으면 자동으로 제거하지 않는다.
+- **설치 실패**: 설치 프로그램은 이번에 추가한 드라이버만 확장, 구성 요소 순서로 제거한다. 확장 제거가 끝나지 않으면 구성 요소를 남겨 둔다. 복구에도 실패했다면 처음 오류와 복구 오류, `%windir%\inf\setupapi.dev.log`를 함께 확인한다.
+- **제거 후 확인**: 수신기를 다시 연결하고 `PEQ=False`, Microsoft 효과, 채널 수와 샘플레이트가 복구됐는지 확인한다. 별도 설정 파일과 백업은 남아 있다.
 
-## 서명 후 설치와 복구
+설치 전 재생 장치의 레지스트리와 권한을 `%ProgramFiles%\G321 Control\Backups`에 백업한다. 두 번 내보낸 결과와 대상 ID가 일치해야 설치가 진행된다. `manifest.json`과 `endpoint.reg`는 비교용이다. 레지스트리 파일 전체를 병합하면 사용자가 나중에 바꾼 설정을 덮어쓰면서 새 등록값은 남길 수 있다.
 
-관리자 x64 PowerShell에서 서명된 패키지 폴더로 이동한다.
+복원 가능성을 점검하려면 본인의 백업을 읽을 수 있는 개인 폴더로 복사하고, 관리자 권한이 없는 PowerShell에서 `.\Test-G321Recovery.ps1 -Backup 'C:\검사용 백업 폴더'`를 실행한다. 이 시험은 현재 사용자의 임시 레지스트리 키로만 데이터를 옮기고 다시 내보내 비교한다. 실제 출력 장치에 복원하지는 않는다.
+
+## 개발자용: 두 Windows 버전을 하나로 묶기
+
+- [Microsoft의 APO 배포 지침](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/deploying-audio-processing-objects)에 따라 Windows 10과 11의 구성 요소 클래스를 분리한다. Hardware Dev Center의 배포 레이블에도 OS 상한과 하한을 지정하고 실제 검증 대상만 선택한다.
+- USB 하드웨어 ID, 자식 구성 요소 ID, [ExtensionId](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/using-an-extension-inf-file)는 동일한 장치와 확장의 업데이트 관계를 유지한다. 두 패키지의 INF와 CAT 이름은 구분한다. Windows 10의 전역 COM 등록(`HKCR`)을 Windows 11의 장치별 등록(`HKR\Classes`)으로 옮길 때는 [새 CLSID가 필요하다](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/implementing-audio-processing-objects).
+- Windows 10은 `{D22C0B6A-CBAA-4E95-AB97-1132A464B491}`, Windows 11은 `{397317F1-6AF3-4D20-86E7-D52903C60B1A}`를 사용한다. 출력 설정의 속성 키는 두 환경 모두 `{D22C0B6A-CBAA-4E95-AB97-1132A464B491},3`이다.
+- 두 확장은 `GLOBAL` 오디오 인터페이스의 헤드폰 노드에 EFX를 등록한다. Microsoft SFX·MFX와 제어판은 유지한다. 기존에 확인한 Microsoft 효과 체인과 속성값·형식이 일치하지 않으면 설치하지 않는다. 특히 Windows 11의 실제 장치 구성은 별도 검증이 필요하다.
+
+신뢰하는 소스 체크아웃에서 아래 명령을 실행한다. 예시 경로는 설치된 WDK와 SDK의 실제 도구 위치로 변경한다.
 
 ```powershell
-.\Manage-G321.ps1 -Action Install
-.\Manage-G321.ps1 -Action Status | Format-List
+.\tools\Build-G321Package.ps1 -InfVerif 'C:\WDK\InfVerif.exe' -Inf2Cat 'C:\WDK\Inf2Cat.exe'
+.\tools\Test-G321Package.ps1 -MockOnly
+.\tools\Test-G321Recovery.ps1 -SelfTest
 ```
 
-관리자는 설치 전에 현재 Render 키와 권한을 %ProgramFiles%\G321 Control\Backups에 저장하고 두 번 내보낸 결과가 같은지 확인한다. 별도의 복원 리허설은 일반 사용자 PowerShell에서 Test-G321Recovery.ps1 -Backup <백업 폴더>로 수행한다. 복원 리허설은 백업 원본을 읽기만 하며, 모든 키 경로를 임시 HKCU 경로로 다시 만든다. 관리자 권한으로는 실행할 수 없다.
+빌더는 `x86_64-pc-windows-msvc` 대상으로 앱과 DLL을 빌드한다. INF 네 개를 `InfVerif /u`로 검사하고 `Inf2Cat`으로 Windows 10용 `10_VB_X64`, Windows 11용 `10_GE_X64,10_25H2_X64` 카탈로그를 만든다. `-MockOnly`와 `-SelfTest`는 장치나 레지스트리를 변경하지 않는다.
 
-PnPUtil은 구성 요소를 먼저 스테이징한 뒤 확장을 적용한다. 설치 중 실패하면 이번 호출에서 새로 스테이징한 패키지만 역순으로 제거한다. 확장 제거에 실패하거나 재시작이 필요하면 구성 요소를 남겨 둔다. 롤백이 끝나지 않았다면 표시된 두 오류와 남은 패키지를 확인한 뒤 다시 시도한다.
-
-Windows가 재시작을 요구하면 작업을 저장한 뒤 재시작하고 Status에서 PEQ=True와 원래 Microsoft CLSID 둘을 확인한다. 구성 요소 설치 뒤 재시작하라는 안내가 나오면 PC를 재시작한다. 그 뒤 `Status`에서 `PEQ=False`라면 같은 버전으로 `Install`을 다시 실행한다. 스테이징만으로는 로드나 음질 개선을 확정할 수 없다.
-
-제거 시 같은 리비전의 패키지를 사용한다. 두 패키지의 드라이버 저장소 원본 INF 이름·공급자·파일 해시를 모두 확인한 뒤 해당 oem 번호만 사용한다. 장치 분리 중에도 제거를 요청할 수 있다. 확장 제거에 재시작이 필요하면 재시작 후 같은 버전으로 Remove를 다시 실행한다.
+1. `target/packages` 아래의 `G321-Control-Windows-x64-unsigned.zip`을 보관하고 별도 폴더에 푼다. 제출 전 DriverVer와 장치 ID 사용 권한을 확인한다.
+2. [Microsoft 서명 요건](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/code-signing-reqs)에 따라 Partner Center에 각 드라이버 패키지를 제출한다. 보호된 오디오 엔진에서 실행하려면 [PETrust](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/inf-signatureattributes-section)에 필요한 기능과 HLK 시험 결과를 별도로 확인한다. INF에 `PETrust=true`를 적거나 카탈로그 서명이 유효하다는 사실만으로 보호된 환경에서 로드할 수 있다고 판단하지 않는다.
+3. Microsoft가 반환한 INF·CAT·DLL만 해당 OS 폴더에 교체한다. 원본 `SHA256SUMS.txt`를 유지한다. 반환된 CAT을 다시 생성하지 않는다.
+4. 같은 소스 체크아웃에서 다음 명령으로 네 카탈로그와 각 파일의 소속을 검증하고 `G321-Control-Windows-x64-signed.zip`을 만든다. 새 ZIP을 풀고 파일 목록과 새 체크섬을 확인한다.
 
 ```powershell
-.\Manage-G321.ps1 -Action Remove
-.\Manage-G321.ps1 -Action Status | Format-List
+.\tools\Build-G321Package.ps1 -SignedPackage 'C:\빌드\서명본' -SignTool 'C:\SDK\signtool.exe'
+.\tools\Test-G321Package.ps1 -Package 'C:\빌드\새 ZIP을 푼 폴더' -ManifestOnly
 ```
 
-제거 후 G321을 재연결하고 PEQ=False, 원래 MSFX 값과 채널·샘플레이트를 확인한다. 불일치하면 백업 manifest의 endpoint ID와 SHA-256을 확인하고 현재 FxProperties와 endpoint.reg를 대조한다. 백업의 권한과 값은 복구 기준이다. 전체 레지스트리 병합은 나중에 바뀐 사용자 설정까지 덮어쓰며 새 등록값을 제거할 수 없으므로 사용하지 않는다. 드라이버가 재구성되지 않으면 Windows의 장치 설치 로그 %windir%\inf\setupapi.dev.log에서 두 INF의 적용·제거 결과를 확인하고 동일 서명 패키지로 제거를 재시도한다.
+`-ManifestOnly`는 배포자 신원이나 PETrust를 확인하지 않는다. 옵션 없는 패키지 시험은 G321을 연결한 별도 시험 PC에서 미서명 빌드와 일반 사용자 권한으로만 실행한다. 소스와 패키지의 INF를 비교하고 소스의 확장 INF로 임시 사용자 레지스트리 키에 기록할 형식을 시험한다. 실제 설치는 하지 않는다.
 
-## 실제 출력 인수 시험
+## 실제 출력 검증
 
-1. 같은 음량·공유 모드·48 kHz 스테레오·Microsoft 효과 설정으로 설치 전 250 Hz와 4 kHz 신호의 RMS를 기록한다. 다른 출력 1개 이상과 G321 마이크의 효과 체인·동작도 기록한다. 청력 보호를 위해 낮은 레벨에서 시작한다.
-2. 설치 후 새 스트림을 열고 Status 및 Windows 오디오 추적으로 G321 그래프의 APO 로드를 확인한다. 설치 전과 같은 신호를 같은 조건에서 측정해 g321-peq 합산 응답과 비교한다. WASAPI 루프백의 캡처 지점이 EFX 앞이면 EFX를 측정할 수 없으므로 헤드폰 커플러 및 독립 입력을 사용한다. 다른 출력과 마이크의 결과도 전후 비교한다.
-3. 설치한 APO 패키지와 같은 배포본의 GUI를 사용한다. GUI에서 **원음 (EQ 끔)**을 선택한 뒤 **G321 출력에 설정 저장**을 누르면 활성 G321 재생 엔드포인트의 전용 속성 {D22C0B6A-CBAA-4E95-AB97-1132A464B491},3에 PEQ·Bypass 설정을 기록한다. 저장 여부를 다시 읽어 확인하고 그래프가 재초기화된 뒤 같은 신호를 측정한다. 기존 인스턴스는 초기화 당시 설정을 유지한다. 접근 거부 시 GUI는 저장 실패를 표시한다. 장치 등록 상태 표시는 오디오 엔진 로드의 증거로 사용할 수 없다. Windows 전체 향상 기능을 끄면 Microsoft 효과도 함께 꺼져 PEQ 단독 Bypass 비교에 사용할 수 없다.
-4. G HUB 실행, 다른 출력 전환, G321 재연결, 재부팅 후 재측정한다. 제거 후 원래 효과 체인과 출력 레벨이 복구되었는지 기록한다. 서명 전 독립 호스트 결과와 실제 audiodg·음향 측정 결과는 구분한다.
+1. 낮은 음량에서 시작한다. 설치 전후 같은 조건(공유 모드, 48 kHz 스테레오, 같은 Microsoft 효과 설정)으로 250 Hz와 4 kHz 신호의 RMS를 비교한다. 다른 출력과 G321 마이크도 함께 확인한다.
+2. 새 재생 스트림과 Windows 오디오 추적으로 보호된 오디오 엔진에서 APO가 로드되는지 확인한다. 루프백이 EFX 앞의 신호를 캡처한다면 독립 입력과 헤드폰 측정 장비를 사용한다.
+3. 출력 창에서 신호를 계속 재생한 채 두 프리셋을 번갈아 선택한다. 재생 중 설정이 바뀌는지, 끊김이나 튀는 소리가 없는지, EQ를 끄면 원래 출력으로 돌아오는지 확인한다. Windows 전체 오디오 향상 기능을 끄면 Microsoft 효과까지 꺼지므로 G321 EQ만 비교할 수 없다.
+4. G HUB 실행, 다른 출력 전환, 수신기 재연결, 재부팅과 제거 후에도 다시 확인한다. 독립 호스트에서 측정한 결과와 실제 출력을 구분해 기록한다.

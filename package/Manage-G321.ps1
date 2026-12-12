@@ -1,8 +1,7 @@
-[CmdletBinding()]
-param([ValidateSet('Plan','Install','Remove','Status')][string]$Action='Plan')
+# Internal helpers. Only Setup-G321.ps1 dispatches live operations.
+if($MyInvocation.InvocationName -ne '.'){throw 'Use Setup-G321.ps1.'}
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
-$clsid='{D22C0B6A-CBAA-4E95-AB97-1132A464B491}'
 $effects='{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D}'
 $modes='{D3993A3F-99C2-4402-B5EC-A92A0367664B}'
 $default='{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}'
@@ -16,10 +15,34 @@ $base=@{
     '{B725F130-47EF-101A-A5F1-02608C9EEBAC},10'='Microsoft Audio Home Theater Effects'
 }
 $plus=$base.Clone()
-$plus["$effects,7"]=$clsid
 $plus["$modes,7"]=[string[]]@($default)
-$infs=@((Join-Path $PSScriptRoot 'component/g321peq.inf'),(Join-Path $PSScriptRoot 'extension/g321extension.inf'))
-
+function Set-DriverProfile($Selected,[string]$Root) {
+    $script:selectedProfile=$Selected
+    $script:clsid=$Selected.Clsid
+    $script:plus["$effects,7"]=$Selected.Clsid
+    $script:infs=@((Join-Path $Root $Selected.Component),(Join-Path $Root $Selected.Extension))
+    $script:dll=Join-Path $Root $Selected.Dll
+    $other=$Profiles | Where-Object { $_.Family -ne $Selected.Family }
+    $script:otherInfs=@((Join-Path $Root $other.Component),(Join-Path $Root $other.Extension))
+}
+function Assert-DriverIdentity($Selected,[string]$Root){
+    $component=Get-Content -LiteralPath (Join-Path $Root $Selected.Component) -Encoding Unicode
+    $extension=Get-Content -LiteralPath (Join-Path $Root $Selected.Extension) -Encoding Unicode
+    $classId=if($Selected.Family -eq 'Win11'){'{5989FCE8-9CD0-467D-8A6A-5419E31529D4}'}else{'{5C4C3332-344D-483C-8739-259E934C9CC8}'}
+    $expected='Clsid="'+$Selected.Clsid+'"'
+    if($component -notcontains ('Class='+$Selected.Class) -or $component -notcontains ('ClassGuid='+$classId) -or
+       $component -notcontains $expected -or $extension -notcontains $expected -or
+       $component -notcontains '%Name%=Effect,SWC\G321Control_PEQ_D22C0B6A' -or
+       $extension -notcontains 'ComponentIDs=G321Control_PEQ_D22C0B6A' -or
+       $extension -notcontains '%Description%=Headset,USB\VID_046D&PID_0B39&MI_00' -or
+       $extension -notcontains 'ExtensionId={e80f4b26-9637-4ab8-865f-2f00e8ef6fb4}' -or
+       $component -notcontains 'PETrust=true' -or $component -notcontains 'g321_apo.dll=SignatureAttributes.PETrust'){
+        throw "Driver identity mismatch: $($Selected.Family)"
+    }
+    if($Selected.Family -eq 'Win11' -and (($component -match '^HKCR,') -or !($component -match '^HKR,Classes\\CLSID\\'))){
+        throw 'Expected device-relative COM registration.'
+    }
+}
 function Assert-Chain($Key,$Expected) {
     if ($Key.GetValueNames().Count -ne $Expected.Count){throw "Unexpected effect chain at $($Key.Name)"}
     foreach($n in $Expected.Keys){
@@ -65,6 +88,8 @@ function Assert-InstallCatalogs {
         $cat=[IO.Path]::ChangeExtension($inf,'cat')
         if((Get-AuthenticodeSignature -LiteralPath $cat).Status -ne 'Valid'){throw "Trusted signed catalog required: $cat"}
     }
+    Assert-CatalogMembers ([IO.Path]::ChangeExtension($infs[0],'cat')) @($infs[0],$dll)
+    Assert-CatalogMembers ([IO.Path]::ChangeExtension($infs[1],'cat')) @($infs[1])
 }
 function Assert-UnsignedRehearsal([string[]]$Inputs=$infs) {
     foreach($inf in $Inputs){
@@ -74,6 +99,9 @@ function Assert-UnsignedRehearsal([string[]]$Inputs=$infs) {
 }
 function Get-PackageState {
     # Validate both identities before making any change, including during Remove.
+    foreach($other in $otherInfs){
+        if(Get-Published $other){throw 'Driver package for another Windows family present. Automatic migration refused.'}
+    }
     $state=@{}
     foreach($inf in $infs){$state[$inf]=Get-Published $inf}
     $state
@@ -99,8 +127,8 @@ function Remove-Pair([hashtable]$Preserve=@{}) {
         if(Get-Published $inf){throw "Removal pending for $published. Check Status before retrying."}
     }
 }
-function Install-Pair {
-    $before=Get-PackageState
+function Install-Pair([hashtable]$Before) {
+    if(!$Before){$Before=Get-PackageState}
     if($before[$infs[1]] -and !$before[$infs[0]]){
         throw 'Extension present without component. Resolve the incomplete installation before retrying.'
     }
@@ -120,51 +148,32 @@ function Install-Pair {
         throw $failure
     }
 }
-function Invoke-Management {
-    $build=[int](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuildNumber
-    if($build -ne 19045 -or ![Environment]::Is64BitProcess){throw 'Requires x64 PowerShell on Windows 10 22H2 (19045).'}
-    if($Action -in @('Plan','Status')){
-        Get-Target
-        foreach($flow in @('Render','Capture')){
-            $root="HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\$flow"
-            foreach($device in Get-ChildItem -LiteralPath $root){
-                if($device.GetValue('DeviceState') -ne 1){continue}
-                $fx=Get-Item -LiteralPath ($device.PSPath+'\FxProperties') -ErrorAction SilentlyContinue
-                if($fx -and $fx.GetValue("$effects,7") -eq $clsid){
-                    if($flow -ne 'Render' -or $device.PSChildName -ne (Get-Target).Endpoint){throw "Unexpected PEQ binding: $flow $($device.PSChildName)"}
-                }
+function Get-CheckedTarget {
+    $target=Get-Target
+    foreach($flow in @('Render','Capture')){
+        $root="HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\$flow"
+        foreach($device in Get-ChildItem -LiteralPath $root){
+            if($device.GetValue('DeviceState') -ne 1){continue}
+            $fx=Get-Item -LiteralPath ($device.PSPath+'\FxProperties') -ErrorAction SilentlyContinue
+            if($fx -and ($fx.GetValue("$effects,7") -in $Profiles.Clsid)){
+                if($flow -ne 'Render' -or $device.PSChildName -ne $target.Endpoint){throw "Unexpected PEQ binding: $flow $($device.PSChildName)"}
             }
         }
-        foreach($inf in $infs){$cat=[IO.Path]::ChangeExtension($inf,'cat');[pscustomobject]@{Catalog=$cat;Signature=if(Test-Path -LiteralPath $cat){(Get-AuthenticodeSignature -LiteralPath $cat).Status.ToString()}else{'Missing'}}}
-        return
     }
-    if($Action -eq 'Install'){Assert-InstallCatalogs}
-    $admin=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
-    if(!$admin.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run the requested package operation in an elevated x64 PowerShell.'}
-    $mutex=[Threading.Mutex]::new($false,'Global\G321Control-Package-D22C0B6A')
-    $owns=$false
-    try{
-        try{$owns=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$owns=$true}
-        if(!$owns){throw 'Another package operation is active.'}
-        if($Action -eq 'Remove'){
-            Remove-Pair
-            foreach($inf in $infs){if(Get-Published $inf){throw "Removal pending for $inf"}}
-            'Packages removed or already absent. Reconnect and run Status to verify endpoint restoration.'
-            return
-        }
-        $target=Get-Target
-        $backup=(& (Join-Path $PSScriptRoot 'Backup-G321.ps1') -Directory (Join-Path $env:ProgramFiles 'G321 Control/Backups') | Select-Object -Last 1).Path
-        Write-Host "Backup: $backup"
-        # Backup-G321 compares two independent exports. Recovery rehearsals run unprivileged.
-        $manifest=Get-Content -LiteralPath (Join-Path $backup 'manifest.json') -Raw | ConvertFrom-Json
-        if($manifest.endpoint -ne $target.Endpoint -or (Get-Target).Endpoint -ne $target.Endpoint){throw 'Endpoint changed while backing up.'}
-        if(Install-Pair){
-            Write-Warning 'Staging requires a restart. Restart Windows, run Status and retry Install if PEQ is not registered.'
-            return
-        }
-        'Driver packages staged. Run Status after PnP settles or after a requested restart to confirm PEQ binding.'
-    }finally{if($owns){$mutex.ReleaseMutex()};$mutex.Dispose()}
+    $target
 }
-if($MyInvocation.InvocationName -ne '.'){Invoke-Management}
+function Invoke-InstallTransaction([hashtable]$Before){
+    # Install-Pair owns rollback up to staging; after that, application failure
+    # may only unstage drivers which were absent from this installation's snapshot.
+    if(Install-Pair -Before $Before){return $true}
+    try{Publish-Application}
+    catch{
+        $failure=$_
+        try{Remove-Pair -Preserve $Before}
+        catch{throw "Application failure: $($failure.Exception.Message) Driver rollback incomplete: $($_.Exception.Message)"}
+        throw $failure
+    }
+    return $false
+}
 
 

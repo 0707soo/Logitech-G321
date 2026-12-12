@@ -1,7 +1,9 @@
-//! Windows 10 endpoint effect. Only construction/negotiation touches COM properties.
+//! Windows endpoint effect. Only initialization and control threads use COM properties.
 #![allow(non_snake_case)]
-use g321_peq::Processor;
+mod live;
+use g321_peq::{LiveProcessor, Processor, Updates};
 use g321_settings::{SETTINGS_PID, Settings};
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::{
     cell::UnsafeCell,
@@ -26,6 +28,7 @@ use windows::{
 };
 
 pub const CLSID: GUID = GUID::from_u128(0xd22c0b6a_cbaa_4e95_ab97_1132a464b491);
+pub const CLSID_WIN11: GUID = GUID::from_u128(0x397317f1_6af3_4d20_86e7_d52903c60b1a);
 pub const BYPASS: PROPERTYKEY = PROPERTYKEY {
     fmtid: CLSID,
     pid: 2,
@@ -95,17 +98,6 @@ fn legacy_bypass(store: Option<&IPropertyStore>) -> bool {
     }
 }
 
-fn target(store: &IPropertyStore) -> Result<bool> {
-    let instance = property(store, &ENDPOINT_INSTANCE)?.to_ascii_uppercase();
-    let parent = property(store, &USB_PARENT)?.to_ascii_uppercase();
-    let mut parts = parent.split('\\');
-    Ok(instance.starts_with(r"SWD\MMDEVAPI\{0.0.0.00000000}.{")
-        && parts.next() == Some("{1}.USB")
-        && parts.next() == Some("VID_046D&PID_0B39&MI_00")
-        && parts.next().is_some_and(|s| !s.is_empty())
-        && parts.next().is_none())
-}
-
 fn format(media: &IAudioMediaType) -> Result<UNCOMPRESSEDAUDIOFORMAT> {
     let mut f = UNCOMPRESSEDAUDIOFORMAT::default();
     unsafe {
@@ -137,7 +129,7 @@ fn negotiate(
 }
 
 struct Stream {
-    dsp: Processor,
+    dsp: LiveProcessor,
     channels: u32,
     max_frames: u32,
 }
@@ -145,16 +137,20 @@ struct Stream {
 // allocation avoids locking (and later unlocking) unrelated heap objects.
 // This covers DSP data, not the host buffers, COM wrapper or code pages.
 const _: () = assert!(!std::mem::needs_drop::<Stream>());
-struct LockedStream(NonNull<Stream>);
+struct Locked<T>(NonNull<T>);
+// Dedicated, exclusively owned Windows pages; references follow T's normal
+// threading requirements. No clone of the owning pointer is exposed.
+unsafe impl<T: Send> Send for Locked<T> {}
+unsafe impl<T: Sync> Sync for Locked<T> {}
 
-impl LockedStream {
-    fn new(stream: Stream) -> Result<Self> {
-        let bytes = size_of::<Stream>();
+impl<T> Locked<T> {
+    fn new(stream: T) -> Result<Self> {
+        let bytes = size_of::<T>();
         unsafe {
             // VirtualAlloc gives page-aligned storage; Stream uses only
             // naturally aligned scalars and fixed-size arrays.
             let region = VirtualAlloc(None, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            let ptr = NonNull::new(region.cast::<Stream>()).ok_or(E_OUTOFMEMORY)?;
+            let ptr = NonNull::new(region.cast::<T>()).ok_or(E_OUTOFMEMORY)?;
             if let Err(e) = VirtualLock(region, bytes) {
                 let _ = VirtualFree(region, 0, MEM_RELEASE);
                 return Err(e);
@@ -164,19 +160,58 @@ impl LockedStream {
         }
     }
 
-    fn get_mut(&mut self) -> &mut Stream {
+    fn get(&self) -> &T {
+        unsafe { self.0.as_ref() }
+    }
+    fn get_mut(&mut self) -> &mut T {
         // The slot guard serializes all readers/writers and release.
         unsafe { self.0.as_mut() }
     }
 }
 
-impl Drop for LockedStream {
+impl<T> Drop for Locked<T> {
     fn drop(&mut self) {
         unsafe {
             let region = self.0.as_ptr().cast();
             ptr::drop_in_place(self.0.as_ptr());
-            let _ = VirtualUnlock(region, size_of::<Stream>());
+            let _ = VirtualUnlock(region, size_of::<T>());
             let _ = VirtualFree(region, 0, MEM_RELEASE);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    updates: Updates,
+    activity: AtomicBool,
+    stop: AtomicBool,
+}
+const _: () = assert!(!std::mem::needs_drop::<Shared>());
+struct LockedStream {
+    stream: Locked<Stream>,
+    shared: Arc<Locked<Shared>>,
+    reader: Option<std::thread::Thread>,
+}
+impl LockedStream {
+    fn new(stream: Stream) -> Result<Self> {
+        Ok(Self {
+            stream: Locked::new(stream)?,
+            shared: Arc::new(Locked::new(Shared::default())?),
+            reader: None,
+        })
+    }
+    fn get_mut(&mut self) -> &mut Stream {
+        self.stream.get_mut()
+    }
+    fn parts(&mut self) -> (&mut Stream, &Shared) {
+        (self.stream.get_mut(), self.shared.get())
+    }
+}
+impl Drop for LockedStream {
+    fn drop(&mut self) {
+        self.shared.get().stop.store(true, Ordering::Release);
+        if let Some(reader) = &self.reader {
+            reader.unpark();
         }
     }
 }
@@ -223,8 +258,8 @@ impl StreamSlot {
 #[derive(Default)]
 struct Effect {
     initialized: AtomicBool,
-    bypass: AtomicBool,
-    settings: OnceLock<Settings>,
+    class: GUID,
+    binding: OnceLock<live::Binding>,
     stream: StreamSlot,
     // Last field: keep the module alive until the locked stream is released.
     _module: ModuleRef,
@@ -234,8 +269,7 @@ impl IAudioProcessingObject_Impl for Effect_Impl {
     fn Reset(&self) -> Result<()> {
         self.stream.access(|slot| {
             if let Some(stream) = slot.as_mut().map(LockedStream::get_mut) {
-                stream.dsp.set_bypass(true);
-                stream.dsp.set_bypass(self.bypass.load(Ordering::Relaxed));
+                stream.dsp.reset();
             }
             Ok(())
         })
@@ -245,7 +279,7 @@ impl IAudioProcessingObject_Impl for Effect_Impl {
     }
     fn GetRegistrationProperties(&self) -> Result<*mut APO_REG_PROPERTIES> {
         let mut r = APO_REG_PROPERTIES {
-            clsid: CLSID,
+            clsid: self.class,
             Flags: APO_FLAG(APO_FLAG_DEFAULT.0 | APO_FLAG_INPLACE.0),
             u32MajorVersion: 1,
             u32MinInputConnections: 1,
@@ -277,33 +311,47 @@ impl IAudioProcessingObject_Impl for Effect_Impl {
         if self.initialized.load(Ordering::Acquire) {
             return Err(APOERR_ALREADY_INITIALIZED.into());
         }
-        if data.is_null()
-            || ![
-                size_of::<APOInitSystemEffects>(),
-                size_of::<APOInitSystemEffects2>(),
-            ]
-            .contains(&(n as usize))
-        {
+        if data.is_null() || (n as usize) < size_of::<APOInitBaseStruct>() {
             return Err(E_INVALIDARG.into());
         }
-        // Both Win10 initialization structures share this prefix.
-        let init = unsafe { &*data.cast::<APOInitSystemEffects>() };
-        if init.APOInit.cbSize != n || init.APOInit.clsid != CLSID {
+        let header = unsafe { &*data.cast::<APOInitBaseStruct>() };
+        if header.cbSize != n || header.clsid != self.class {
             return Err(E_INVALIDARG.into());
         }
-        let store = init.pAPOEndpointProperties.as_ref().ok_or(E_POINTER)?;
-        if !target(store)? {
-            return Err(E_ACCESSDENIED.into());
-        }
-        let raw = saved_json(store);
-        let settings = Settings::for_endpoint(raw.as_ref().map(|s| s.as_deref()), || {
-            legacy_bypass(init.pAPOSystemEffectsProperties.as_ref())
-        });
-        let bypass = settings.bypass;
-        self.settings
-            .set(settings)
+        // Version 3 replaces the legacy FX store and reserved fields with
+        // an IServiceProvider. Never reinterpret them as a property store.
+        let binding = unsafe {
+            if n as usize == size_of::<APOInitSystemEffects3>() {
+                let init = &*data.cast::<APOInitSystemEffects3>();
+                live::Binding::capture(
+                    init.pAPOEndpointProperties.as_ref(),
+                    None,
+                    init.pDeviceCollection.as_ref(),
+                    init.InitializeForDiscoveryOnly.as_bool(),
+                )?
+            } else if n as usize == size_of::<APOInitSystemEffects2>() {
+                let init = &*data.cast::<APOInitSystemEffects2>();
+                live::Binding::capture(
+                    init.pAPOEndpointProperties.as_ref(),
+                    init.pAPOSystemEffectsProperties.as_ref(),
+                    init.pDeviceCollection.as_ref(),
+                    init.InitializeForDiscoveryOnly.as_bool(),
+                )?
+            } else if n as usize == size_of::<APOInitSystemEffects>() {
+                let init = &*data.cast::<APOInitSystemEffects>();
+                live::Binding::capture(
+                    init.pAPOEndpointProperties.as_ref(),
+                    init.pAPOSystemEffectsProperties.as_ref(),
+                    init.pDeviceCollection.as_ref(),
+                    false,
+                )?
+            } else {
+                return Err(E_INVALIDARG.into());
+            }
+        };
+        self.binding
+            .set(binding)
             .map_err(|_| APOERR_ALREADY_INITIALIZED)?;
-        self.bypass.store(bypass, Ordering::Relaxed);
         self.initialized.store(true, Ordering::Release);
         Ok(())
     }
@@ -360,20 +408,11 @@ impl IAudioProcessingObjectConfiguration_Impl for Effect_Impl {
             if input.u32MaxFrameCount == 0 || output.u32MaxFrameCount < input.u32MaxFrameCount {
                 return Err(APOERR_INVALID_OUTPUT_MAXFRAMECOUNT.into());
             }
-            let plan = self
-                .settings
-                .get()
-                .ok_or(APOERR_NOT_INITIALIZED)?
-                .plan(f.fFramesPerSecond as u32)
-                .map_err(|_| APOERR_INVALID_COEFFICIENT)?;
-            let mut dsp = Processor::new(plan, f.dwSamplesPerFrame as usize)
-                .map_err(|_| APOERR_INVALID_CONNECTION_FORMAT)?;
-            dsp.set_bypass(self.bypass.load(Ordering::Relaxed));
-            *slot = Some(LockedStream::new(Stream {
-                dsp,
-                channels: f.dwSamplesPerFrame,
-                max_frames: input.u32MaxFrameCount,
-            })?);
+            *slot = Some(self.binding.get().ok_or(APOERR_NOT_INITIALIZED)?.prepare(
+                f.fFramesPerSecond as u32,
+                f.dwSamplesPerFrame,
+                input.u32MaxFrameCount,
+            )?);
             Ok(())
         })
     }
@@ -406,7 +445,7 @@ impl IAudioProcessingObjectRT_Impl for Effect_Impl {
             out.u32BufferFlags = BUFFER_INVALID;
             out.u32ValidFrameCount = 0;
             let _ = self.stream.try_access(|state| {
-                let Some(s) = state.as_mut().map(LockedStream::get_mut) else {
+                let Some((s, shared)) = state.as_mut().map(LockedStream::parts) else {
                     return;
                 };
                 if input.u32ValidFrameCount > s.max_frames
@@ -428,7 +467,8 @@ impl IAudioProcessingObjectRT_Impl for Effect_Impl {
                         ptr::copy(input.pBuffer as *const f32, dst, count);
                     }
                     let samples = slice::from_raw_parts_mut(dst, count);
-                    if s.dsp.process(samples).is_err() {
+                    shared.activity.store(true, Ordering::Release);
+                    if s.dsp.process(samples, &shared.updates).is_err() {
                         return;
                     }
                     out.u32BufferFlags = if input.u32BufferFlags == BUFFER_SILENT
@@ -471,6 +511,7 @@ impl Drop for ModuleRef {
 #[implement(IClassFactory)]
 #[derive(Default)]
 struct Factory {
+    class: GUID,
     _module: ModuleRef,
 }
 impl IClassFactory_Impl for Factory_Impl {
@@ -489,7 +530,11 @@ impl IClassFactory_Impl for Factory_Impl {
         if outer.as_ref().is_some() {
             return Err(CLASS_E_NOAGGREGATION.into());
         }
-        let effect: IAudioProcessingObject = Effect::default().into();
+        let effect: IAudioProcessingObject = Effect {
+            class: self.class,
+            ..Default::default()
+        }
+        .into();
         unsafe { effect.query(iid, out).ok() }
     }
     fn LockServer(&self, lock: BOOL) -> Result<()> {
@@ -517,17 +562,24 @@ pub unsafe extern "system" fn DllGetClassObject(
     }
     unsafe {
         *out = ptr::null_mut();
-        if *class != CLSID {
+        if *class != CLSID && *class != CLSID_WIN11 {
             return CLASS_E_CLASSNOTAVAILABLE;
         }
-        let factory: IClassFactory = Factory::default().into();
+        let factory: IClassFactory = Factory {
+            class: *class,
+            ..Default::default()
+        }
+        .into();
         factory.query(iid, out)
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DllCanUnloadNow() -> HRESULT {
-    if OBJECTS.load(Ordering::Acquire) == 0 && SERVER_LOCKS.load(Ordering::Acquire) == 0 {
+    if OBJECTS.load(Ordering::Acquire) == 0
+        && SERVER_LOCKS.load(Ordering::Acquire) == 0
+        && live::idle()
+    {
         S_OK
     } else {
         S_FALSE
@@ -554,7 +606,7 @@ mod tests {
         for _ in 0..2 {
             let dsp = Processor::new(Settings::default().plan(48000).unwrap(), 2).unwrap();
             let stream = LockedStream::new(Stream {
-                dsp,
+                dsp: LiveProcessor::new(dsp),
                 channels: 2,
                 max_frames: 1,
             })
@@ -565,9 +617,12 @@ mod tests {
             })
             .unwrap();
             let mut frame = [0.5, 0.];
-            slot.try_access(|s| s.as_mut().unwrap().get_mut().dsp.process(&mut frame))
-                .unwrap()
-                .unwrap();
+            slot.try_access(|s| {
+                let (stream, shared) = s.as_mut().unwrap().parts();
+                stream.dsp.process(&mut frame, &shared.updates)
+            })
+            .unwrap()
+            .unwrap();
             assert!(frame[0].is_finite() && frame[0] != 0.);
             assert_eq!(frame[1], 0.);
             slot.access(|s| {

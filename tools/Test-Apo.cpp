@@ -16,6 +16,7 @@
 #include <string>
 using namespace Microsoft::WRL;
 static const GUID clsid = {0xd22c0b6a,0xcbaa,0x4e95,{0xab,0x97,0x11,0x32,0xa4,0x64,0xb4,0x91}};
+static const GUID clsid11={0x397317f1,0x6af3,0x4d20,{0x86,0xe7,0xd5,0x29,0x03,0xc6,0x0b,0x1a}};
 static void check(HRESULT hr) { if(FAILED(hr)) throw hr; }
 
 // Only the uncompressed-format negotiation is exercised by this host.
@@ -142,9 +143,99 @@ static void measure(IAudioProcessingObject* effect, IMMDevice* device, bool bypa
     if(!std::isfinite(db) || fabs(db-expectedDb)>0.02)throw E_FAIL;
 }
 
+// Memory-store-only host. No collection, live endpoint, activation or playback.
+// Both the original and updated settings must be visible on ONE locked graph.
+static void live_fixture(IClassFactory* factory, const GUID& classId){
+    ComPtr<IPropertyStore> memory;
+    check(PSCreateMemoryPropertyStore(IID_PPV_ARGS(&memory)));
+    auto put=[&](const PROPERTYKEY& key, const wchar_t* text){
+        PROPVARIANT v{};
+        check(InitPropVariantFromString(text,&v));
+        const HRESULT hr=memory->SetValue(key,v);
+        PropVariantClear(&v);
+        check(hr);
+        check(memory->Commit());
+    };
+    const PROPERTYKEY parent={{0xb3f8fa53,0x0004,0x438e,{0x90,0x03,0x51,0xa4,0x6e,0x13,0x9b,0xfc}},2};
+    const PROPERTYKEY instance={{0x9c119480,0xddc2,0x4954,{0xa1,0x50,0x5b,0xd2,0x40,0xd4,0x54,0xad}},2};
+    const PROPERTYKEY eq={clsid,3};
+    put(parent,LR"({1}.USB\VID_046D&PID_0B39&MI_00\isolated-fixture)");
+    put(instance,LR"(SWD\MMDEVAPI\{0.0.0.00000000}.{CCE51093-305C-4A65-8FE9-6760301D3414})");
+    auto level=[&](int db){
+        std::wstring json=LR"({"version":1,"bands":[],"preamp":{"Manual":)";
+        json+=std::to_wstring(db)+LR"(},"bypass":false})";
+        put(eq,json.c_str());
+    };
+    level(-6);
+    ComPtr<IAudioProcessingObject> effect;
+    check(factory->CreateInstance(nullptr,IID_PPV_ARGS(&effect)));
+    APO_REG_PROPERTIES* reg=nullptr;
+    check(effect->GetRegistrationProperties(&reg));
+    const bool classMatches=reg && IsEqualGUID(reg->clsid,classId);
+    CoTaskMemFree(reg);
+    if(!classMatches)throw E_UNEXPECTED;
+    APOInitSystemEffects2 init{};
+    init.APOInit={sizeof(init),classId};
+    init.pAPOEndpointProperties=memory.Get();
+    check(effect->Initialize(sizeof(init),reinterpret_cast<BYTE*>(&init)));
+    ComPtr<IAudioProcessingObjectConfiguration> config;
+    ComPtr<IAudioProcessingObjectRT> rt;
+    check(effect.As(&config)); check(effect.As(&rt));
+    auto media=Make<Format>();
+    media->value.guidFormatType=KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    media->value.dwSamplesPerFrame=2;
+    media->value.fFramesPerSecond=48000;
+    media->value.dwBytesPerSampleContainer=4;
+    media->value.dwValidBitsPerSample=32;
+    constexpr unsigned frames=128;
+    APO_CONNECTION_DESCRIPTOR desc{};
+    desc.pFormat=media.Get(); desc.u32MaxFrameCount=frames;
+    desc.u32Signature=APO_CONNECTION_DESCRIPTOR_SIGNATURE;
+    APO_CONNECTION_DESCRIPTOR* descriptors[]={&desc};
+    check(config->LockForProcess(1,descriptors,1,descriptors));
+    std::vector<float> input(frames*2,0.25f), output(input.size());
+    APO_CONNECTION_PROPERTY src{},dst{};
+    src.u32Signature=dst.u32Signature=APO_CONNECTION_PROPERTY_SIGNATURE;
+    src.u32BufferFlags=BUFFER_VALID; src.u32ValidFrameCount=frames;
+    src.pBuffer=reinterpret_cast<UINT_PTR>(input.data());
+    dst.pBuffer=reinterpret_cast<UINT_PTR>(output.data());
+    APO_CONNECTION_PROPERTY *ip=&src,*op=&dst;
+    auto wait_for=[&](double db){
+        const double expected=0.25*std::pow(10.,db/20.);
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+        do {
+            rt->APOProcess(1,&ip,1,&op);
+            if(dst.u32BufferFlags!=BUFFER_VALID || dst.u32ValidFrameCount!=frames)throw E_FAIL;
+            bool ready=true;
+            for(float sample:output){
+                if(!std::isfinite(sample) || sample<0. || sample>0.25001)throw E_FAIL;
+                if(std::abs(sample-expected)>0.00001)ready=false;
+            }
+            if(ready)return;
+            Sleep(5);
+        }while(std::chrono::steady_clock::now()<deadline);
+        throw HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    };
+    wait_for(-6);
+    level(-18); level(-12); wait_for(-12);
+    put(eq,L"{"); wait_for(0);
+    level(-9); wait_for(-9);
+    // A different receiver instance must no longer influence this stream.
+    put(parent,LR"({1}.USB\VID_046D&PID_0B39&MI_00\replacement)");
+    level(-3); wait_for(0);
+    check(config->UnlockForProcess());
+    printf("Private PID 3 reload, recovery and endpoint isolation passed.\n");
+}
+
 int wmain(int argc,wchar_t**argv){
-    const bool perf=argc==4 && wcscmp(argv[3],L"--benchmark")==0;
-    if(argc!=3 && !perf)return 2;
+    if(argc<3)return 2;
+    bool perf=false,win11=false;
+    for(int i=3;i<argc;i++){
+        if(wcscmp(argv[i],L"--benchmark")==0)perf=true;
+        else if(wcscmp(argv[i],L"--win11")==0)win11=true;
+        else return 2;
+    }
+    const GUID& classId=win11?clsid11:clsid;
     try{
         check(CoInitializeEx(nullptr,COINIT_MULTITHREADED));
         if(perf)memory("before_dll");
@@ -154,7 +245,18 @@ int wmain(int argc,wchar_t**argv){
         auto get=reinterpret_cast<HRESULT(STDAPICALLTYPE*)(REFCLSID,REFIID,void**)>(GetProcAddress(dll,"DllGetClassObject"));
         if(!get)throw E_NOINTERFACE;
         ComPtr<IClassFactory> factory;
-        check(get(clsid,IID_PPV_ARGS(&factory)));
+        check(get(classId,IID_PPV_ARGS(&factory)));
+        if(wcscmp(argv[2],L"--private")==0){
+            live_fixture(factory.Get(),classId);
+            factory.Reset();
+            auto canUnload=reinterpret_cast<HRESULT(STDAPICALLTYPE*)()>(GetProcAddress(dll,"DllCanUnloadNow"));
+            if(!canUnload)throw E_NOINTERFACE;
+            for(unsigned attempt=0;attempt<300 && canUnload()!=S_OK;attempt++)Sleep(10);
+            if(canUnload()!=S_OK)throw E_FAIL;
+            FreeLibrary(dll);
+            CoUninitialize();
+            return 0;
+        }
         ComPtr<IMMDeviceEnumerator> enumerator;
         check(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&enumerator)));
         ComPtr<IMMDeviceCollection> devices;
@@ -185,7 +287,7 @@ int wmain(int argc,wchar_t**argv){
                 check(InitPropVariantFromUInt32(variant==LegacyBypass || variant==StoredEq,&value));
                 check(props->SetValue(key,value));PropVariantClear(&value);
                 APOInitSystemEffects2 init{};
-                init.APOInit={sizeof(init),clsid};
+                init.APOInit={sizeof(init),classId};
                 init.pAPOEndpointProperties=endpoint.Get();
                 init.pAPOSystemEffectsProperties=props.Get();
                 // Copy the real device identity into a private property store for

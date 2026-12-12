@@ -1,6 +1,6 @@
 # EQ 프리셋 출처
 
-- **Default**: EQ를 켠 상태에서 필터를 적용하지 않습니다. **원음 (EQ 끔)**은 EQ 처리 자체를 건너뜁니다.
+- **Default**: EQ를 켠 상태에서 필터를 적용하지 않습니다. `원음 (EQ 끔)`은 EQ 처리 자체를 건너뜁니다.
 - **Presence + Treble**: 저중음(250·500 Hz)을 줄이고, 2.5~4 kHz와 고음을 높입니다. 이 프로젝트에서 만든 실험용 설정입니다.
 
 아래 세 가지는 [MilcioSSQ/eq의 공개 프리셋](https://github.com/MilcioSSQ/eq/blob/5e294b506ea13be1489310fcd67f397739d38eb0/index.html#L354-L404)을 JSON으로 옮긴 것입니다. Logitech 공식 설정이나 G321 실측 보정값은 아닙니다.
