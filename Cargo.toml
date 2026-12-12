@@ -1,0 +1,19 @@
+[package]
+name = "g321-control"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+hidapi = { version = "2.6", default-features = false }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[workspace]
+members = ["peq", "apo", "gui", "settings"]
+default-members = [".", "peq", "apo", "gui", "settings"]
+resolver = "3"

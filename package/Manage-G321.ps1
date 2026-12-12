@@ -1,0 +1,135 @@
+[CmdletBinding()]
+param([ValidateSet('Plan','Install','Remove','Status')][string]$Action='Plan')
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+$clsid='{D22C0B6A-CBAA-4E95-AB97-1132A464B491}'
+$effects='{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D}'
+$modes='{D3993A3F-99C2-4402-B5EC-A92A0367664B}'
+$default='{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}'
+$base=@{
+    "$effects,0"='{DFF21CE2-F70F-11D0-B917-00A0C9223196}'
+    "$effects,3"='{5860E1C5-F95C-4A7A-8EC8-8AEF24F379A1}'
+    "$effects,5"='{62DC1A93-AE24-464C-A43E-452F824C4250}'
+    "$effects,6"='{637C490D-EEE3-4C0A-973F-371958802DA2}'
+    "$modes,5"=[string[]]@($default)
+    "$modes,6"=[string[]]@($default)
+    '{B725F130-47EF-101A-A5F1-02608C9EEBAC},10'='Microsoft Audio Home Theater Effects'
+}
+$plus=$base.Clone()
+$plus["$effects,7"]=$clsid
+$plus["$modes,7"]=[string[]]@($default)
+$infs=@((Join-Path $PSScriptRoot 'component/g321peq.inf'),(Join-Path $PSScriptRoot 'extension/g321extension.inf'))
+
+function Assert-Chain($Key,$Expected) {
+    if ($Key.GetValueNames().Count -ne $Expected.Count){throw "Unexpected effect chain at $($Key.Name)"}
+    foreach($n in $Expected.Keys){
+        $v=$Key.GetValue($n)
+        if ($null -eq $v -or $v.GetType() -ne $Expected[$n].GetType() -or
+            ($v -join '|') -ne ($Expected[$n] -join '|')){throw "Unexpected property $n at $($Key.Name)"}
+    }
+}
+function Get-Target {
+    $targets=@(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render' | Where-Object {
+        $_.GetValue('DeviceState') -eq 1 -and (Get-Item -LiteralPath ($_.PSPath+'\Properties')).GetValue('{b3f8fa53-0004-438e-9003-51a46e139bfc},2') -match '^\{1\}\.USB\\VID_046D&PID_0B39&MI_00\\[^\\]+$'
+    })
+    if($targets.Count -ne 1){throw "Expected one active G321 render endpoint; found $($targets.Count)."}
+    $key=$targets[0]
+    $p=Get-Item -LiteralPath ($key.PSPath+'\Properties')
+    $parent=$p.GetValue('{b3f8fa53-0004-438e-9003-51a46e139bfc},2').Substring(4)
+    $category='{6994AD04-93EF-11D0-A3CC-00A0C9223196}'
+    $devicePath='HKLM:\SYSTEM\CurrentControlSet\Control\DeviceClasses\'+$category+'\##?#'+$parent.Replace('\','#')+'#'+$category+'\#GLOBAL\Device Parameters'
+    $fx=Get-Item -LiteralPath ($key.PSPath+'\FxProperties')
+    $installed=$fx.GetValue("$effects,7") -eq $clsid
+    if ($installed){Assert-Chain $fx $plus}else{Assert-Chain $fx $base}
+    Assert-Chain (Get-Item -LiteralPath ($devicePath+'\MSFX\1')) $base
+    if(Test-Path -LiteralPath ($devicePath+'\FX')){
+        $groups=@(Get-ChildItem -LiteralPath ($devicePath+'\FX'))
+        if($groups.Count -ne 1 -or $groups[0].PSChildName -ne '0'){throw 'Existing custom FX association.'}
+        Assert-Chain $groups[0] $plus
+        if(!$installed){throw 'Partial registration; inspect or remove the owned package first.'}
+    }elseif($installed){throw 'Endpoint registration disagrees with interface state.'}
+    [pscustomobject]@{Endpoint=$key.PSChildName;UsbParent=$parent;PEQ=$installed;MicrosoftSfx=$fx.GetValue("$effects,5");MicrosoftMfx=$fx.GetValue("$effects,6")}
+}
+function Get-Published([string]$Inf) {
+    $filename=[IO.Path]::GetFileName($Inf)
+    $matches=@(Get-WindowsDriver -Online | Where-Object { [IO.Path]::GetFileName($_.OriginalFileName) -eq $filename -and $_.ProviderName -eq 'G321 Control' })
+    if($matches.Count -gt 1){throw "Multiple installed revisions of $filename; refusing ambiguous removal."}
+    if($matches.Count){
+        $pkg=$matches[0]
+        if($pkg.Driver -notmatch '^oem[0-9]+\.inf$' -or (Get-FileHash -LiteralPath $Inf).Hash -ne (Get-FileHash -LiteralPath $pkg.OriginalFileName).Hash){throw "Stored INF does not match $filename."}
+        return $pkg.Driver
+    }
+}
+function Invoke-Pnp([string[]]$Arguments) {
+    & "$env:SystemRoot\System32\pnputil.exe" @Arguments | Out-Host
+    if($LASTEXITCODE -eq 3010){Write-Warning 'Windows requested a restart.'}
+    elseif($LASTEXITCODE -ne 0){throw "PnPUtil exit $LASTEXITCODE ($Arguments)"}
+}
+function Remove-Owned([string]$Inf) {
+    $published=Get-Published $Inf
+    if($published){Invoke-Pnp @('/delete-driver',$published,'/uninstall')}
+}
+function Install-Pair {
+    $before=@{}
+    foreach($inf in $infs){$before[$inf]=Get-Published $inf}
+    try {
+        foreach($inf in $infs){
+            Invoke-Pnp @('/add-driver',$inf,'/install')
+            if(!(Get-Published $inf)){throw "Could not confirm staged package $inf"}
+        }
+    } catch {
+        $failure=$_
+        foreach($inf in @($infs[1],$infs[0])){if(!$before[$inf]){Remove-Owned $inf}}
+        throw $failure
+    }
+}
+function Invoke-Management {
+    $build=[int](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuildNumber
+    if($build -ne 19045 -or ![Environment]::Is64BitProcess){throw 'Requires x64 PowerShell on Windows 10 22H2 (19045).'}
+    if($Action -in @('Plan','Status')){
+        Get-Target
+        foreach($flow in @('Render','Capture')){
+            $root="HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\$flow"
+            foreach($device in Get-ChildItem -LiteralPath $root){
+                if($device.GetValue('DeviceState') -ne 1){continue}
+                $fx=Get-Item -LiteralPath ($device.PSPath+'\FxProperties') -ErrorAction SilentlyContinue
+                if($fx -and $fx.GetValue("$effects,7") -eq $clsid){
+                    if($flow -ne 'Render' -or $device.PSChildName -ne (Get-Target).Endpoint){throw "Unexpected PEQ binding: $flow $($device.PSChildName)"}
+                }
+            }
+        }
+        foreach($inf in $infs){$cat=[IO.Path]::ChangeExtension($inf,'cat');[pscustomobject]@{Catalog=$cat;Signature=if(Test-Path -LiteralPath $cat){(Get-AuthenticodeSignature -LiteralPath $cat).Status.ToString()}else{'Missing'}}}
+        return
+    }
+    if($Action -eq 'Install'){
+        foreach($inf in $infs){
+            $cat=[IO.Path]::ChangeExtension($inf,'cat')
+            if((Get-AuthenticodeSignature -LiteralPath $cat).Status -ne 'Valid'){throw "Trusted signed catalog required: $cat"}
+        }
+    }
+    $admin=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    if(!$admin.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Run the requested package operation in an elevated x64 PowerShell.'}
+    $mutex=[Threading.Mutex]::new($false,'Global\G321Control-Package-D22C0B6A')
+    $owns=$false
+    try{
+        try{$owns=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$owns=$true}
+        if(!$owns){throw 'Another package operation is active.'}
+        if($Action -eq 'Remove'){
+            Remove-Owned $infs[1]
+            Remove-Owned $infs[0]
+            foreach($inf in $infs){if(Get-Published $inf){throw "Removal pending for $inf"}}
+            'Packages removed or already absent. Reconnect and run Status to verify endpoint restoration.'
+            return
+        }
+        $target=Get-Target
+        $backup=(& (Join-Path $PSScriptRoot 'Backup-G321.ps1') -Directory (Join-Path $env:ProgramFiles 'G321 Control/Backups') | Select-Object -Last 1).Path
+        Write-Host "Backup: $backup"
+        # Backup-G321 compares two independent exports. Recovery rehearsals run unprivileged.
+        if((Get-Target).Endpoint -ne $target.Endpoint){throw 'Endpoint changed while backing up.'}
+        Install-Pair
+        'Driver packages staged. Run Status after PnP settles or after a requested restart to confirm PEQ binding.'
+    }finally{if($owns){$mutex.ReleaseMutex()};$mutex.Dispose()}
+}
+if($MyInvocation.InvocationName -ne '.'){Invoke-Management}
+
+
