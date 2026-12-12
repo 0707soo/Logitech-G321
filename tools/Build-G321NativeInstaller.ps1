@@ -59,7 +59,7 @@ try{
         }
     }finally{$outputZip.Dispose()}
     $stageExe=Join-Path $stage 'G321-Control-Setup.exe'
-    $sources=@('Program.cs','DirectRegistry.cs','DirectFiles.cs') | ForEach-Object {Join-Path $source $_}
+    $sources=@('Program.cs','DirectRegistry.cs','DirectFiles.cs','AudioService.cs') | ForEach-Object {Join-Path $source $_}
     $define=@()
     if($Preview4Recovery){
         $repoRoot=Split-Path $PSScriptRoot -Parent

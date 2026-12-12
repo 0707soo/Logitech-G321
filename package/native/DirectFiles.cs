@@ -367,7 +367,21 @@ internal static partial class Setup
                 string path = Path.Combine(stage, item.Key);
                 if (item.Key == Receipt || !Exists(path)) continue;
                 CheckContent(path, item.Value, false);
-                File.Delete(path);
+                try { File.Delete(path); }
+                catch (UnauthorizedAccessException error)
+                {
+                    if (!audio || item.Key != DllName) throw;
+                    if ((File.GetAttributes(path) & FileAttributes.ReadOnly) != 0)
+                        throw new IOException("EQ DLL이 읽기 전용입니다. Windows Audio를 다시 시작해도 해결되지 않습니다. "
+                            + error.Message, error);
+                    throw new PendingApoDelete(error);
+                }
+                catch (IOException error)
+                {
+                    int code = error.HResult & 0xffff;
+                    if (!audio || item.Key != DllName || (code != 32 && code != 33)) throw;
+                    throw new PendingApoDelete(error);
+                }
             }
             string preset = Path.Combine(stage, "preset");
             if (!audio && Exists(preset)) Directory.Delete(preset, false);
@@ -447,7 +461,7 @@ internal static partial class Setup
                 catch (Exception rollback)
                 {
                     throw new IOException("설치 실패: " + error.Message + " 복구 미완료: " + rollback.Message
-                        + " 재시작 후 같은 EXE에서 제거를 다시 실행하세요.", error);
+                        + " 재생 앱을 종료하고 같은 EXE에서 제거를 다시 실행하세요.", error);
                 }
                 throw;
             }
@@ -519,9 +533,10 @@ internal static partial class Setup
                 CheckContent(pending, record.Bytes, true);
                 File.Delete(pending);
             }
+            catch (PendingApoDelete) { throw; }
             catch (IOException error)
             {
-                throw new IOException("파일 제거가 끝나지 않았습니다. Windows 재시작 후 같은 EXE로 제거를 다시 실행하세요. "
+                throw new IOException("파일 제거가 끝나지 않았습니다. 같은 EXE로 제거를 다시 실행하세요. "
                     + error.Message, error);
             }
         }

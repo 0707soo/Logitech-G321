@@ -50,6 +50,8 @@ internal static partial class Setup
                     TestPayload();
                     TestRegistry();
                     TestFiles();
+                    TestAudioService();
+                    TestAudioConsent();
                     Console.WriteLine("PASS: native installer self-tests (temporary files and synthetic data only).");
                     return 0;
                 case "--verify":
@@ -85,7 +87,7 @@ internal static partial class Setup
                         {
                             if (elevated == null) throw new InvalidOperationException("관리자 권한 요청을 시작하지 못했습니다.");
                             elevated.WaitForExit();
-                            if (elevated.ExitCode == 0) ShowCompletion(action);
+                            if (elevated.ExitCode == 0) Console.WriteLine("작업이 완료되었습니다.");
                             else Console.Error.WriteLine("설치 또는 제거가 완료되지 않았습니다. 관리자 창의 오류를 확인하세요.");
                             return elevated.ExitCode;
                         }
@@ -98,8 +100,13 @@ internal static partial class Setup
                             try { owned = gate.WaitOne(0); }
                             catch (AbandonedMutexException) { owned = true; }
                             if (!owned) throw new InvalidOperationException("다른 G321 설치 작업이 진행 중입니다.");
-                            if (action == "--install") Install(files);
-                            else Remove(files);
+                            bool askAudio = (interactive || delegated) && !Console.IsInputRedirected;
+                            if (action == "--install")
+                            {
+                                Install(files);
+                                ActivateAudio(askAudio);
+                            }
+                            else RemoveWithAudioRetry(files, askAudio);
                         }
                         finally { if (owned) gate.ReleaseMutex(); }
                     }
@@ -130,11 +137,78 @@ internal static partial class Setup
         }
     }
 
+    private sealed class PendingApoDelete : IOException
+    {
+        internal PendingApoDelete(Exception cause)
+            : base("EQ DLL 정리를 마치지 못했습니다. 제거 기록을 보존했습니다. "
+                + "재생 앱을 종료하고 Windows Audio를 다시 시작한 뒤 같은 EXE로 제거를 다시 실행하세요. "
+                + cause.Message, cause) { }
+    }
+
+    private static bool ConfirmAudioRestart(bool allowPrompt, TextReader input, TextWriter output)
+    {
+        if (!allowPrompt) return false;
+        output.Write("PC의 재생·녹음이 잠시 끊깁니다. Windows Audio만 다시 시작할까요? [y/N]: ");
+        string reply = (input.ReadLine() ?? "").Trim();
+        return String.Equals(reply, "y", StringComparison.OrdinalIgnoreCase) || reply == "예";
+    }
+
+    private static void ActivateAudio(bool allowPrompt)
+    {
+        if (!ConfirmAudioRestart(allowPrompt, Console.In, Console.Out))
+        {
+            Console.WriteLine("Windows Audio는 다시 시작하지 않았습니다. 필요한 경우 서비스만 직접 다시 시작할 수 있습니다.");
+            return;
+        }
+
+        try
+        {
+            RestartWindowsAudio();
+            Console.WriteLine("Windows Audio를 다시 시작했습니다. 재생 앱을 다시 열어 실제 EQ를 확인하세요.");
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine("설치는 완료됐지만 Windows Audio를 다시 시작하지 못했습니다: " + error.Message);
+        }
+    }
+
+    private static void RemoveWithAudioRetry(Dictionary<string, byte[]> files, bool allowPrompt)
+    {
+        try { Remove(files); }
+        catch (PendingApoDelete cleanup)
+        {
+            Console.Error.WriteLine("등록 해제 후 EQ DLL 정리가 남아 있습니다.");
+            if (!ConfirmAudioRestart(allowPrompt, Console.In, Console.Out)) throw;
+            try { RestartWindowsAudio(); }
+            catch (Exception error)
+            {
+                throw new IOException("Windows Audio를 다시 시작하지 못했습니다. 제거 기록은 보존했습니다. "
+                    + error.Message, cleanup);
+            }
+            // At most one retry, using the same verified pending journal.
+            Remove(files);
+        }
+    }
+
+    private static void TestAudioConsent()
+    {
+        foreach (string input in new[] { "", "n", "yes", " y no ", "1" })
+            if (ConfirmAudioRestart(true, new StringReader(input), TextWriter.Null))
+                throw new InvalidOperationException("Explicit audio restart consent was not required.");
+        foreach (string input in new[] { "y", "Y", " 예 " })
+        {
+            if (!ConfirmAudioRestart(true, new StringReader(input), TextWriter.Null)
+                || ConfirmAudioRestart(false, new StringReader(input), TextWriter.Null))
+                throw new InvalidOperationException("Audio restart consent was not scoped to an interactive session.");
+        }
+    }
+
+
     private static void ShowCompletion(string action)
     {
         if (action == "--install")
         {
-            Console.WriteLine("G321 앱과 EQ 효과를 등록했습니다. Windows를 다시 시작한 뒤 일반 재생에서 실제 소리를 확인하세요.");
+            Console.WriteLine("G321 앱과 EQ 효과를 등록했습니다. G321을 재생 장치로 선택하고 실제 소리를 확인하세요.");
             Console.WriteLine(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
                 @"G321 Control\App\g321-control-gui.exe"));
         }
