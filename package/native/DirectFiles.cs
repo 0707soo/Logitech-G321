@@ -9,21 +9,32 @@ using System.Text.RegularExpressions;
 
 internal static partial class Setup
 {
-    // Program.Main owns the shared package mutex for both operations.
-    internal static void Install(Dictionary<string, byte[]> files)
+    // All operations run under the package mutex.
+    private static bool Install(Dictionary<string, byte[]> files, bool ask)
     {
-        new DirectFiles(files).Deploy();
+        var op = OpenInstallation(files, ask);
+        return op.InstallOrUpdate();
     }
 
-    internal static void Remove(Dictionary<string, byte[]> files)
+    private static DirectFiles OpenInstallation(Dictionary<string, byte[]> files, bool ask)
     {
-        new DirectFiles(files).Restore();
+        var current = new DirectFiles(files, false, ask);
+        if (!RecoveryOnly && HasPreview6Recovery() && current.NeedsKnownRecovery())
+        {
+            new DirectFiles(ReadPayload(Preview6Resource), true, ask).RecoverKnownInstallation();
+            current = new DirectFiles(files, false, ask);
+        }
+        return current;
     }
 
-    // Only the explicit removal action can pass the verified preview.6 payload.
-    private static void RemovePreview6(Dictionary<string, byte[]> files)
+    private static void Remove(Dictionary<string, byte[]> files, bool ask)
     {
-        new DirectFiles(files, true).Restore();
+        OpenInstallation(files, ask).Restore();
+    }
+
+    private static void RemovePreview6(Dictionary<string, byte[]> files, bool ask)
+    {
+        new DirectFiles(files, true, ask).Restore();
     }
 
     internal static void TestFiles()
@@ -43,16 +54,17 @@ internal static partial class Setup
 
         private readonly Dictionary<string, byte[]> files;
         private readonly string root, legacy, previous, normal, recovery, state;
-        private readonly string backups, app, direct, dll, pending, active, manifest;
-        private readonly bool preview6;
+        private readonly string backups, app, direct, dll, pending, active, intent, manifest;
+        private readonly bool preview6, ask;
 
-        internal DirectFiles(Dictionary<string, byte[]> payload, bool recoveringPreview6 = false)
+        internal DirectFiles(Dictionary<string, byte[]> payload, bool recoveringPreview6 = false, bool askToForce = false)
         {
             if (!Administrator() || !Environment.Is64BitProcess)
                 throw new UnauthorizedAccessException("64비트 관리자 권한으로 다시 실행하세요.");
             if (recoveringPreview6 && (RecoveryOnly || !payload.ContainsKey("BUILD-INFO.txt")))
                 throw new InvalidOperationException("preview.6 제거 전용 설치 파일을 확인하세요.");
             preview6 = recoveringPreview6;
+            ask = askToForce;
             files = payload;
             manifest = Manifest(payload);
             string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
@@ -72,13 +84,28 @@ internal static partial class Setup
             dll = Path.Combine(direct, DllName);
             pending = Path.Combine(backups, "Direct-native.pending");
             active = Path.Combine(backups, "Direct-native.active");
-            CheckClosed();
+            intent = Path.Combine(backups, "Direct-native.upgrade");
+        }
+
+        private DirectFiles(Dictionary<string, byte[]> payload, string fixturePath)
+        {
+            files = payload;
+            manifest = Manifest(payload);
+            root = state = backups = fixturePath;
+            legacy = previous = normal = recovery = fixturePath;
+            app = Path.Combine(root, "App");
+            direct = Path.Combine(root, "Direct");
+            dll = Path.Combine(direct, DllName);
+            pending = Path.Combine(root, "fixture.pending");
+            active = Path.Combine(root, "fixture.active");
+            intent = Path.Combine(root, "fixture.upgrade");
         }
 
         private static bool HasRecord(string folder)
         {
             return Exists(Path.Combine(folder, "Direct-native.active"))
-                || Exists(Path.Combine(folder, "Direct-native.pending"));
+                || Exists(Path.Combine(folder, "Direct-native.pending"))
+                || Exists(Path.Combine(folder, "Direct-native.upgrade"));
         }
 
         // Only inspect the directory itself until trust is established. An
@@ -132,20 +159,16 @@ internal static partial class Setup
             if (selected == null || selected == state) return state;
             if (RecoveryOnly && selected == legacy) return legacy;
             if (preview6 && selected == previous) return previous;
-            if (selected == recovery)
-                throw new IOException("preview.6 제거 복구가 남아 있습니다. 같은 메뉴에서 제거를 다시 실행하세요.");
+            if (!RecoveryOnly && !preview6) return selected;
             throw new IOException("다른 버전의 설치 기록이 남아 있습니다. 해당 버전의 제거 도구를 사용하세요.");
         }
 
-        private static void CheckClosed()
+        private void CheckClosed(Record record, bool allowClose)
         {
-            foreach (string name in new[] { "g321-control", "g321-control-gui" })
-            {
-                Process[] processes = Process.GetProcessesByName(name);
-                foreach (Process p in processes) p.Dispose();
-                if (processes.Length != 0)
-                    throw new IOException("트레이와 출력 창을 포함해 G321 Control을 종료한 후 다시 시도하세요.");
-            }
+            if (!Exists(app)) return;
+            VerifyTree(record, app, false, true);
+            CheckInstalledProcesses(app, record.Hashes["g321-control-gui.exe"],
+                record.Hashes["g321-control.exe"], allowClose, ask);
         }
 
         private static bool Exists(string path)
@@ -181,7 +204,7 @@ internal static partial class Setup
             return true;
         }
 
-        private static void VerifyPath(string path, bool directory, bool restricted, bool readOnlyContainer = false)
+        internal static void VerifyPath(string path, bool directory, bool restricted, bool readOnlyContainer = false)
         {
             FileAttributes flags = File.GetAttributes(path);
             if ((flags & FileAttributes.ReparsePoint) != 0 || ((flags & FileAttributes.Directory) != 0) != directory)
@@ -281,6 +304,8 @@ internal static partial class Setup
             internal readonly string Id;
             internal readonly Target Device;
             internal readonly byte[] Bytes, Marker;
+            internal readonly Dictionary<string, string> Hashes;
+            internal readonly string Inventory;
 
             internal Record(string nonce, Target target, string inventory)
             {
@@ -291,19 +316,36 @@ internal static partial class Setup
                     || !Regex.IsMatch(target.Parent, @"\AUSB\\VID_046D&PID_0B39&MI_00\\[a-zA-Z0-9&._-]+\z",
                         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
                     throw new InvalidDataException("G321 설치 기록의 장치 정보가 잘못되었습니다.");
+                Inventory = inventory;
+                Hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+                string[] entries = inventory.Split('\n');
+                int index = 0;
+                foreach (string name in PayloadNames)
+                {
+                    if (name == "BUILD-INFO.txt" && (index >= entries.Length
+                        || !entries[index].EndsWith("  " + name, StringComparison.Ordinal))) continue;
+                    if (index >= entries.Length || entries[index].Length != 66 + name.Length
+                        || !entries[index].EndsWith("  " + name, StringComparison.Ordinal)
+                        || !Regex.IsMatch(entries[index].Substring(0, 64), @"\A[0-9a-f]{64}\z"))
+                        throw new InvalidDataException("설치 파일 목록 형식이 지원되지 않습니다.");
+                    Hashes.Add(name.Replace('/', '\\'), entries[index++].Substring(0, 64));
+                }
+                if (index + 1 != entries.Length || entries[index] != "")
+                    throw new InvalidDataException("설치 파일 목록에 알 수 없는 항목이 있습니다.");
                 Id = nonce;
                 Device = target;
                 Bytes = Encoding.UTF8.GetBytes(PackageId + "\n" + Id + "\n" + target.Endpoint + "\n" + target.Parent + "\n" + inventory);
                 Marker = Encoding.ASCII.GetBytes(PackageId + ":" + Id + ":" + PayloadHash(Bytes));
             }
 
-            internal static Record Parse(byte[] bytes, string inventory)
+            internal static Record Parse(byte[] bytes, string inventory = null)
             {
                 string[] lines = Encoding.UTF8.GetString(bytes).Split('\n');
                 if (lines.Length < 5 || lines[0] != PackageId) throw new InvalidDataException("설치 기록 형식 오류입니다.");
-                var record = new Record(lines[1], new Target(lines[2], lines[3]), inventory);
+                var record = new Record(lines[1], new Target(lines[2], lines[3]),
+                    inventory ?? String.Join("\n", lines, 4, lines.Length - 4));
                 if (PayloadHash(record.Bytes) != PayloadHash(bytes))
-                    throw new InvalidDataException("기록이 변경되었거나 설치 파일이 다릅니다. 설치에 사용한 동일한 EXE로 제거하세요.");
+                    throw new InvalidDataException("설치 기록의 내용과 검증값이 일치하지 않습니다.");
                 return record;
             }
         }
@@ -318,14 +360,20 @@ internal static partial class Setup
             return Path.Combine(backups, "Direct-native-" + record.Id + (audio ? "-Direct" : "-App"));
         }
 
-        private Dictionary<string, byte[]> Expected(Record record, bool audio)
+        private static Dictionary<string, string> Expected(Record record, bool audio)
         {
-            var expected = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-            expected.Add(Receipt, record.Marker);
-            foreach (string name in PayloadNames)
-                if (name != "BUILD-INFO.txt" && (name == DllName) == audio)
-                    expected.Add(name.Replace('/', '\\'), files[name]);
+            var expected = new Dictionary<string, string>(StringComparer.Ordinal);
+            expected.Add(Receipt, PayloadHash(record.Marker));
+            foreach (var item in record.Hashes)
+                if (item.Key != "BUILD-INFO.txt" && (item.Key == DllName) == audio)
+                    expected.Add(item.Key, item.Value);
             return expected;
+        }
+
+        private static void CheckHash(string path, string hash)
+        {
+            if (PayloadHash(ReadBounded(path, FileLimit, false)) != hash)
+                throw new InvalidDataException("설치 파일의 검증값이 다릅니다: " + path);
         }
 
         private void Prepare(Record record, bool audio)
@@ -333,8 +381,10 @@ internal static partial class Setup
             string stage = Stage(record, audio);
             CreateFolder(stage, false, audio);
             if (!audio) CreateFolder(Path.Combine(stage, "preset"), false, false);
+            WriteNew(Path.Combine(stage, Receipt), record.Marker, false, audio);
             foreach (var item in Expected(record, audio))
-                WriteNew(Path.Combine(stage, item.Key), item.Value, false, audio);
+                if (item.Key != Receipt)
+                    WriteNew(Path.Combine(stage, item.Key), files[item.Key.Replace('\\', '/')], false, audio);
             VerifyTree(record, stage, audio, true);
         }
 
@@ -361,13 +411,13 @@ internal static partial class Setup
                 throw new InvalidDataException("설치 소유 기록이 없습니다: " + folder);
         }
 
-        private static void ValidateEntry(Dictionary<string, byte[]> expected, string folder, string name)
+        private static void ValidateEntry(Dictionary<string, string> expected, string folder, string name)
         {
-            byte[] data;
+            string data;
             if (!expected.TryGetValue(name, out data))
                 throw new InvalidDataException("설치 프로그램이 만든 파일이 아닙니다. 다른 곳에 보관한 후 다시 시도하세요: "
                     + Path.Combine(folder, name));
-            CheckContent(Path.Combine(folder, name), data, false);
+            CheckHash(Path.Combine(folder, name), data);
             expected.Remove(name);
         }
 
@@ -392,6 +442,12 @@ internal static partial class Setup
                 VerifyTree(record, installed, audio, true);
                 Directory.Move(installed, stage);
             }
+            DeleteStage(record, audio);
+        }
+
+        private void DeleteStage(Record record, bool audio)
+        {
+            string stage = Stage(record, audio);
             if (!Exists(stage)) return;
             VerifyTree(record, stage, audio, false);
             // Never recursively delete a folder, remove the receipt last, and
@@ -400,7 +456,7 @@ internal static partial class Setup
             {
                 string path = Path.Combine(stage, item.Key);
                 if (item.Key == Receipt || !Exists(path)) continue;
-                CheckContent(path, item.Value, false);
+                CheckHash(path, item.Value);
                 try { File.Delete(path); }
                 catch (UnauthorizedAccessException error)
                 {
@@ -448,10 +504,236 @@ internal static partial class Setup
             // Even for an old installation, both files must still be private.
             registered = Exists(active);
             if (registered == Exists(pending))
-                throw new InvalidDataException("설치 기록이 없거나 여러 개입니다. 설치했던 버전의 EXE를 사용하세요.");
-            Record record = Record.Parse(ReadBounded(registered ? active : pending, RecordLimit, true), manifest);
+                throw new InvalidDataException("설치 기록이 없거나 여러 개입니다. 설치 폴더는 변경하지 않았습니다.");
+            Record record = Record.Parse(ReadBounded(registered ? active : pending, RecordLimit, true), RecoveryOnly || preview6 ? manifest : null);
             CheckContent(Archive(record), record.Bytes, true);
             return record;
+        }
+
+        internal bool NeedsKnownRecovery()
+        {
+            return backups == normal && !HasRecord(backups) && Exists(app) && Exists(direct);
+        }
+
+        internal void RecoverKnownInstallation()
+        {
+            RecoverMissingJournal();
+        }
+
+        internal bool InstallOrUpdate()
+        {
+            if (Exists(intent)) ResolveUpgrade(true);
+            if (Exists(pending))
+            {
+                // An earlier removal may have unregistered audio already.
+                // Validate the new target before finishing that cleanup.
+                FindTarget();
+                RestoreRecord(null);
+                new DirectFiles(files, false, ask).Deploy();
+                return true;
+            }
+            if (!Exists(active))
+            {
+                Deploy();
+                return false;
+            }
+
+            bool registered;
+            Record old = Current(out registered);
+            CheckPair(old, false);
+            CheckPair(old, true);
+            VerifyTree(old, app, false, true);
+            VerifyTree(old, direct, true, true);
+            if (old.Inventory == manifest)
+            {
+                RequireSameTarget(old.Device, FindTarget());
+                CheckOwned(old.Device, CheckedRegistration(old.Device, dll), true);
+                return true;
+            }
+            RequireSameTarget(old.Device, FindTarget());
+            CheckOwned(old.Device, CheckedRegistration(old.Device, dll), true);
+            CheckClosed(old, true);
+            if (Exists(intent + ".abort"))
+            {
+                CheckContent(intent + ".abort", old.Marker, true);
+                File.Delete(intent + ".abort");
+            }
+
+            var next = new Record(Guid.NewGuid().ToString("N"), old.Device, manifest);
+            string temp = intent + "." + next.Id + ".tmp";
+            try
+            {
+                Prepare(next, false);
+                Prepare(next, true);
+                WriteNew(Archive(next), next.Bytes, true, false);
+                // Durable intent is published only once both new trees and archives exist.
+                WriteNew(temp, Encoding.ASCII.GetBytes(old.Id + "\n" + next.Id + "\n"), true, false);
+                File.Move(temp, intent);
+            }
+            catch (Exception error)
+            {
+                try
+                {
+                    DeleteStage(next, true);
+                    DeleteStage(next, false);
+                    if (Exists(temp))
+                    {
+                        CheckContent(temp, Encoding.ASCII.GetBytes(old.Id + "\n" + next.Id + "\n"), true);
+                        File.Delete(temp);
+                    }
+                    if (Exists(Archive(next)))
+                    {
+                        CheckContent(Archive(next), next.Bytes, true);
+                        File.Delete(Archive(next));
+                    }
+                }
+                catch (Exception cleanup)
+                {
+                    throw new IOException("기존 설치는 유지했습니다. 새 파일 준비와 임시 파일 정리에 실패했습니다: "
+                        + error.Message + " / " + cleanup.Message, error);
+                }
+                throw;
+            }
+            ResolveUpgrade(true);
+            return true;
+        }
+
+        private Record FromArchive(string id)
+        {
+            Guid parsed;
+            if (!Guid.TryParseExact(id, "N", out parsed) || parsed.ToString("N") != id)
+                throw new InvalidDataException("업데이트 기록의 식별자가 올바르지 않습니다.");
+            var record = Record.Parse(ReadBounded(Path.Combine(backups, "Direct-native-" + id + ".journal"),
+                RecordLimit, true));
+            if (record.Id != id) throw new InvalidDataException("업데이트용 보관 기록이 일치하지 않습니다.");
+            return record;
+        }
+
+        // Both cutovers independently have exactly three permitted states.
+        // The full ACLs, receipts and hashes are checked before moving either tree.
+        private int SwitchState(Record old, Record next, bool audio)
+        {
+            string installed = audio ? direct : app;
+            bool retired = Exists(Stage(old, audio)), incoming = Exists(Stage(next, audio)), present = Exists(installed);
+            int phase = SwitchPhase(retired, incoming, present);
+            if (retired) VerifyTree(old, Stage(old, audio), audio, true);
+            if (incoming) VerifyTree(next, Stage(next, audio), audio, true);
+            if (present) VerifyTree(phase == 0 ? old : next, installed, audio, true);
+            return phase;
+        }
+
+        private static int SwitchPhase(bool retired, bool incoming, bool present)
+        {
+            if (!retired && incoming && present) return 0;
+            if (retired && incoming && !present) return 1;
+            if (retired && !incoming && present) return 2;
+            throw new InvalidDataException("업데이트 중간 상태가 예상한 형식과 다릅니다.");
+        }
+
+        private void SwitchTree(Record old, Record next, bool audio, bool forward)
+        {
+            string installed = audio ? direct : app;
+            int phase = SwitchState(old, next, audio);
+            if (forward)
+            {
+                if (phase == 0) MoveInstalledTree(installed, Stage(old, audio), audio);
+                if (phase != 2) Directory.Move(Stage(next, audio), installed);
+                VerifyTree(next, installed, audio, true);
+            }
+            else
+            {
+                if (phase == 2) MoveInstalledTree(installed, Stage(next, audio), audio);
+                if (phase != 0) Directory.Move(Stage(old, audio), installed);
+                VerifyTree(old, installed, audio, true);
+            }
+        }
+
+        private static void MoveInstalledTree(string source, string destination, bool audio)
+        {
+            try { Directory.Move(source, destination); }
+            catch (IOException error)
+            {
+                int code = error.HResult & 0xffff;
+                if (audio && (code == 32 || code == 33)) throw new PendingApoDelete(error);
+                throw;
+            }
+        }
+
+        private void ResolveUpgrade(bool forward)
+        {
+            if (RecoveryOnly || preview6 || !Exists(active) || Exists(pending))
+                throw new InvalidDataException("업데이트 중 올바른 설치 기록을 찾지 못했습니다.");
+            string[] ids = Encoding.ASCII.GetString(ReadBounded(intent, 66, true)).Split('\n');
+            if (ids.Length != 3 || ids[0] == ids[1] || ids[2] != "")
+                throw new InvalidDataException("업데이트 기록이 올바르지 않습니다.");
+            Record old = FromArchive(ids[0]), next = FromArchive(ids[1]);
+            RequireSameTarget(old.Device, next.Device);
+            byte[] current = ReadBounded(active, RecordLimit, true);
+            bool committed = PayloadHash(current) == PayloadHash(next.Bytes);
+            forward = forward && next.Inventory == manifest;
+            string abort = intent + ".abort";
+            if (Exists(abort))
+            {
+                CheckContent(abort, old.Marker, true);
+                if (committed) throw new InvalidDataException("업데이트 완료 기록과 취소 기록이 충돌합니다.");
+                forward = false;
+            }
+            if (!committed)
+            {
+                CheckContent(active, old.Bytes, true);
+                if (Exists(abort))
+                {
+                    VerifyTree(old, app, false, true);
+                    VerifyTree(old, direct, true, true);
+                    if (Exists(Stage(old, false)) || Exists(Stage(old, true)))
+                        throw new InvalidDataException("취소된 업데이트에 이전 파일이 중복되어 있습니다.");
+                    DeleteStage(next, true);
+                    DeleteStage(next, false);
+                    // Either sidecar alone is safe: a fixed abort sidecar is
+                    // retired by the next transaction before staging any data.
+                    File.Delete(intent);
+                    File.Delete(abort);
+                    return;
+                }
+
+                int appPhase = SwitchState(old, next, false);
+                SwitchState(old, next, true);
+                if (forward)
+                {
+                    RequireSameTarget(old.Device, FindTarget());
+                }
+                else RequireUsbParent(old.Device, true);
+                CheckOwned(old.Device, CheckedRegistration(old.Device, dll), true);
+                if (appPhase != 1) CheckClosed(appPhase == 0 ? old : next, true);
+                SwitchTree(old, next, true, forward);
+                if (appPhase != 1) CheckClosed(appPhase == 0 ? old : next, false);
+                SwitchTree(old, next, false, forward);
+
+                if (!forward)
+                {
+                    WriteNew(abort, old.Marker, true, false);
+                    DeleteStage(next, true);
+                    DeleteStage(next, false);
+                    File.Delete(intent);
+                    File.Delete(abort);
+                    return;
+                }
+                RequireSameTarget(old.Device, FindTarget());
+                CheckOwned(old.Device, CheckedRegistration(old.Device, dll), true);
+                CheckContent(active, old.Bytes, true);
+                string commit = intent + "." + Guid.NewGuid().ToString("N") + ".commit";
+                WriteNew(commit, next.Bytes, true, false);
+                File.Replace(commit, active, null);
+                CheckContent(active, next.Bytes, true);
+            }
+
+            if (Exists(Stage(next, true)) || Exists(Stage(next, false)))
+                throw new InvalidDataException("업데이트 후 새 설치 파일이 중복되어 있습니다.");
+            VerifyTree(next, app, false, true);
+            VerifyTree(next, direct, true, true);
+            DeleteStage(old, true);
+            DeleteStage(old, false);
+            File.Delete(intent);
         }
 
         internal void Deploy()
@@ -481,7 +763,7 @@ internal static partial class Setup
                 if (!String.Equals(device.Endpoint, now.Endpoint, StringComparison.OrdinalIgnoreCase)
                     || !String.Equals(device.Parent, now.Parent, StringComparison.OrdinalIgnoreCase))
                     throw new IOException("설치 중 G321 연결이 변경되었습니다.");
-                CheckClosed();
+                CheckClosed(record, false);
                 CheckNew(device, dll);
                 CheckContent(pending, record.Bytes, true);
                 // The registration agent checks all owners on both complete
@@ -534,7 +816,7 @@ internal static partial class Setup
                 string old = Path.Combine(prior, Path.GetFileName(Archive(record)));
                 if (Exists(old)) CheckContent(old, record.Bytes, true);
             }
-            CheckClosed();
+            CheckClosed(record, true);
             if (JournalFolder() != state || HasRecord(state) || Exists(Stage(record, true)) || Exists(Stage(record, false)))
                 throw new InvalidDataException("다른 설치 작업 또는 임시 파일이 남아 있습니다.");
             if (!Exists(state)) CreateFolder(state, true, false);
@@ -544,8 +826,15 @@ internal static partial class Setup
 
         internal void Restore()
         {
+            if (Exists(intent)) ResolveUpgrade(false);
             string recovered = (RecoveryOnly || preview6) && backups == state && !HasRecord(state)
                 ? RecoverMissingJournal() : null;
+            if (recovered == null && !HasRecord(backups))
+            {
+                if (Exists(app) || Exists(direct))
+                    throw new InvalidDataException("설치 파일의 소유 기록을 확인할 수 없어 그대로 두었습니다.");
+                return;
+            }
             RestoreRecord(recovered);
         }
 
@@ -555,12 +844,13 @@ internal static partial class Setup
             Record record = Current(out registered);
             if (transaction != null && transaction != record.Id)
                 throw new InvalidDataException("설치 기록이 작업 중 변경되었습니다.");
-            CheckClosed();
             CheckPair(record, true);
             CheckPair(record, false);
             if (registered)
             {
-                if (preview6)
+                bool isPreview6 = preview6 || (HasPreview6Recovery()
+                    && record.Inventory == Manifest(ReadPayload(Preview6Resource)));
+                if (isPreview6)
                 {
                     // An active preview.6 installation must still have both
                     // verified trees. Only pending (already unregistered) cleanup
@@ -572,10 +862,19 @@ internal static partial class Setup
                         || !String.Equals(live.Parent, record.Device.Parent, StringComparison.OrdinalIgnoreCase))
                         throw new InvalidDataException("preview.6 설치 당시와 G321 연결이 다릅니다.");
                 }
+                RequireUsbParent(record.Device, true);
+                CheckOwned(record.Device, CheckedRegistration(record.Device, dll), false);
+                CheckClosed(record, true);
+                if (Exists(intent + ".abort"))
+                {
+                    CheckContent(intent + ".abort", record.Marker, true);
+                    File.Delete(intent + ".abort");
+                }
                 Unregister(record.Device, dll);
                 CheckContent(active, record.Bytes, true);
                 File.Move(active, pending);
             }
+            else CheckClosed(record, true);
             try
             {
                 Retire(record, true);
@@ -605,7 +904,21 @@ internal static partial class Setup
             string inventory = Manifest(sample);
             var device = new Target("{abcdef12-3456-7890-abcd-ef0123456789}", @"USB\VID_046D&PID_0B39&MI_00\fixture");
             var original = new Record(Guid.NewGuid().ToString("N"), device, inventory);
-            Record read = Record.Parse(original.Bytes, inventory);
+            Record read = Record.Parse(original.Bytes);
+            if (read.Inventory != inventory || read.Hashes.Count != PayloadNames.Length)
+                throw new InvalidOperationException("Version-independent inventory fixture failed.");
+            Reject(delegate { Record.Parse(new UTF8Encoding(false).GetBytes(
+                Encoding.UTF8.GetString(original.Bytes).Replace("preset/Default.json", "preset/../test.json"))); });
+            Reject(delegate { Record.Parse(new UTF8Encoding(false).GetBytes(
+                Encoding.UTF8.GetString(original.Bytes) + read.Hashes[DllName] + "  " + DllName + "\n")); });
+            for (int state = 0; state < 8; state++)
+            {
+                bool r = (state & 4) != 0, n = (state & 2) != 0, l = (state & 1) != 0;
+                int phase = state == 3 ? 0 : state == 6 ? 1 : state == 5 ? 2 : -1;
+                if (phase < 0) Reject(delegate { SwitchPhase(r, n, l); });
+                else if (SwitchPhase(r, n, l) != phase)
+                    throw new InvalidOperationException("Interrupted update fixture failed.");
+            }
             if (read.Id != original.Id || PayloadHash(read.Marker) != PayloadHash(original.Marker)
                 || read.Bytes.Length > RecordLimit) throw new InvalidOperationException("Journal round-trip failed.");
             Reconstruct(original.Marker, read.Marker, device, inventory);
@@ -623,10 +936,12 @@ internal static partial class Setup
             Reject(delegate { Record.Parse(original.Bytes, Manifest(sample)); });
             sample.Remove(DllName);
             Reject(delegate { Manifest(sample); });
+            sample[DllName] = Encoding.ASCII.GetBytes(DllName);
             Reject(delegate { new Record("../other", device, inventory); });
             byte[] changed = (byte[])original.Bytes.Clone();
             changed[changed.Length - 1] ^= 1;
             Reject(delegate { Record.Parse(changed, inventory); });
+            if (Administrator()) TestSwitchOnDisk(sample, device);
             var normal = new RawSecurityDescriptor(Descriptor(true, false, true));
             var adminOnly = new RawSecurityDescriptor(Descriptor(false, true, false));
             var listed = new RawSecurityDescriptor(Descriptor(true, true, false) + ListOnly);
@@ -644,6 +959,48 @@ internal static partial class Setup
                 || !ProtectedAcl(listed, false, true) || ProtectedAcl(listed, true)
                 || ProtectedAcl(deleteChild, false, true))
                 throw new InvalidOperationException("Deployment permissions fixture failed.");
+        }
+        private static void TestSwitchOnDisk(Dictionary<string, byte[]> payload, Target device)
+        {
+            string root = Path.Combine(Path.GetTempPath(), "G321-Upgrader-Fixture-" + Guid.NewGuid().ToString("N"));
+            CreateFolder(root, true, false);
+            var oldOp = new DirectFiles(payload, root);
+            var old = new Record(Guid.NewGuid().ToString("N"), device, oldOp.manifest);
+            var newFiles = new Dictionary<string, byte[]>(payload, StringComparer.Ordinal);
+            newFiles["g321-control-gui.exe"] = Encoding.ASCII.GetBytes("new application fixture");
+            var op = new DirectFiles(newFiles, root);
+            var next = new Record(Guid.NewGuid().ToString("N"), device, op.manifest);
+            try
+            {
+                foreach (bool audio in new[] { false, true })
+                {
+                    string installed = audio ? op.direct : op.app;
+                    oldOp.Prepare(old, audio);
+                    Directory.Move(op.Stage(old, audio), installed);
+                    op.Prepare(next, audio);
+                    // Simulate interruption after the old directory moves.
+                    Directory.Move(installed, op.Stage(old, audio));
+                    if (op.SwitchState(old, next, audio) != 1)
+                        throw new InvalidOperationException("Missing installed tree was not resumable.");
+                    op.SwitchTree(old, next, audio, true);
+                    op.SwitchTree(old, next, audio, false);
+                    op.VerifyTree(old, installed, audio, true);
+                    op.SwitchTree(old, next, audio, true);
+                    op.DeleteStage(old, audio);
+                    op.VerifyTree(next, installed, audio, true);
+                    WriteNew(op.active, old.Bytes, true, false);
+                    WriteNew(op.pending, next.Bytes, true, false);
+                    File.Replace(op.pending, op.active, null);
+                    CheckContent(op.active, next.Bytes, true);
+                    File.Delete(op.active);
+                }
+                Console.WriteLine("PASS: isolated update tree cutover, interrupted resume and rollback, journal replacement.");
+            }
+            finally
+            {
+                // Only this exclusively-created synthetic directory, never Program Files.
+                Directory.Delete(root, true);
+            }
         }
     }
 }

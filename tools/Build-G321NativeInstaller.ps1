@@ -63,6 +63,7 @@ try{
     $stageExe=Join-Path $stage 'G321-Control-Setup.exe'
     $sources=@('Program.cs','DirectRegistry.cs','DirectFiles.cs','AudioService.cs') | ForEach-Object {Join-Path $source $_}
     $define=@()
+    if(!$Preview4Recovery){$sources+=Join-Path $source 'InstalledProcess.cs'}
     if($Preview4Recovery){
         $repoRoot=Split-Path $PSScriptRoot -Parent
         $tag=git -C $repoRoot rev-parse --verify refs/tags/v0.1.0-preview.4
@@ -72,7 +73,16 @@ try{
         if($LASTEXITCODE -ne 0){throw 'Extracting preview.4 registry source failed.'}
         $oldSource=Join-Path $stage 'preview4-source'
         [IO.Compression.ZipFile]::ExtractToDirectory($archive,$oldSource)
-        $sources[1]=Join-Path $oldSource 'package/native/DirectRegistry.cs'
+        $recoveryBase=git -C $repoRoot rev-parse --verify refs/tags/v0.1.0-preview.9
+        if($LASTEXITCODE -ne 0 -or $recoveryBase -ne '5cbc9271ad65ac79ba81da4a84452823de53e8c2'){
+            throw 'The exact preview.9 recovery host source tag is required.'
+        }
+        $hostZip=Join-Path $stage 'preview4-recovery-host.zip'
+        git -C $repoRoot archive --format=zip --output=$hostZip $recoveryBase package/native/Program.cs package/native/DirectFiles.cs package/native/AudioService.cs
+        if($LASTEXITCODE -ne 0){throw 'Extracting the recovery host source failed.'}
+        [IO.Compression.ZipFile]::ExtractToDirectory($hostZip,$oldSource)
+        $sources=@('Program.cs','DirectRegistry.cs','DirectFiles.cs','AudioService.cs') |
+            ForEach-Object {Join-Path $oldSource ('package/native/'+$_)}
         $define=@('/define:PREVIEW4_RECOVERY')
     }
     $legacyResources=@()

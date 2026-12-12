@@ -3,7 +3,7 @@
 Logitech G321 LIGHTSPEED의 배터리를 확인하고 EQ를 조절하는 Windows 프로그램입니다. Logitech 공식 프로그램은 아닙니다.
 
 ## 설치하기
-새 EXE 설치 시험판은 PowerShell 없이 실행됩니다. G321 LIGHTSPEED 수신기를 연결한 Windows PC에서 실제 EQ를 확인하려면 [EXE 설치 시험판 안내](package/NATIVE-SETUP.md)를 참고하세요. 이전 스크립트형 시험판은 PowerShell 실행 정책에 따라 시작이 차단될 수 있습니다.
+EXE 설치 시험판은 PowerShell 없이 실행됩니다. 같은 설치 EXE에서 새 설치, 호환되는 버전 업데이트, 제거를 할 수 있습니다. G321 LIGHTSPEED 수신기를 연결한 Windows PC에서 실제 EQ를 확인하려면 [EXE 설치 시험판 안내](package/NATIVE-SETUP.md)를 참고하세요. 이전 스크립트형 시험판은 PowerShell 실행 정책에 따라 시작이 차단될 수 있습니다.
 
 [GitHub Releases](https://github.com/0707soo/Logitech-G321/releases)의 `v0.1.0-preview.2`는 EQ를 편집하고 미리 보는 시험판입니다. 공개 ZIP을 모두 받아도 실제 재생음의 EQ는 바뀌지 않습니다.
 

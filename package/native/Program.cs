@@ -53,6 +53,7 @@ internal static partial class Setup
                     TestFiles();
                     TestAudioService();
                     TestAudioConsent();
+                    TestInstalledProcesses();
                     Console.WriteLine("PASS: native installer self-tests (temporary files and synthetic data only).");
                     return 0;
                 case "--verify":
@@ -99,6 +100,7 @@ internal static partial class Setup
                             return elevated.ExitCode;
                         }
                     }
+                    bool updated = false;
                     using (var gate = new Mutex(false, @"Global\G321Control-Package-D22C0B6A"))
                     {
                         bool owned = false;
@@ -110,15 +112,15 @@ internal static partial class Setup
                             bool askAudio = (interactive || delegated) && !Console.IsInputRedirected;
                             if (action == "--install")
                             {
-                                Install(files);
-                                ActivateAudio(askAudio);
+                                bool restarted = RemoveWithAudioRetry(delegate { updated = Install(files, askAudio); }, askAudio);
+                                if (!restarted) ActivateAudio(askAudio);
                             }
-                            else RemoveWithAudioRetry(prior6 ? (Action)delegate { RemovePreview6(files); }
-                                : delegate { Remove(files); }, askAudio);
+                            else RemoveWithAudioRetry(prior6 ? (Action)delegate { RemovePreview6(files, askAudio); }
+                                : delegate { Remove(files, askAudio); }, askAudio);
                         }
                         finally { if (owned) gate.ReleaseMutex(); }
                     }
-                    ShowCompletion(action);
+                    ShowCompletion(action, updated);
                     return 0;
                 default:
                     Console.Error.WriteLine("알 수 없는 명령입니다. --help를 사용하세요.");
@@ -148,8 +150,8 @@ internal static partial class Setup
     private sealed class PendingApoDelete : IOException
     {
         internal PendingApoDelete(Exception cause)
-            : base("EQ DLL 정리를 마치지 못했습니다. 제거 기록을 보존했습니다. "
-                + "재생 앱을 종료하고 Windows Audio를 다시 시작한 뒤 같은 EXE로 제거를 다시 실행하세요. "
+            : base("EQ DLL 교체 또는 정리를 마치지 못했습니다. 작업 기록을 보존했습니다. "
+                + "재생 앱을 종료하고 Windows Audio를 다시 시작한 뒤 같은 EXE에서 하던 작업을 다시 실행하세요. "
                 + cause.Message, cause) { }
     }
 
@@ -180,21 +182,22 @@ internal static partial class Setup
         }
     }
 
-    private static void RemoveWithAudioRetry(Action remove, bool allowPrompt)
+    private static bool RemoveWithAudioRetry(Action remove, bool allowPrompt)
     {
-        try { remove(); }
+        try { remove(); return false; }
         catch (PendingApoDelete cleanup)
         {
-            Console.Error.WriteLine("등록 해제 후 EQ DLL 정리가 남아 있습니다.");
+            Console.Error.WriteLine("Windows가 이전 EQ DLL을 사용 중입니다.");
             if (!ConfirmAudioRestart(allowPrompt, Console.In, Console.Out)) throw;
             try { RestartWindowsAudio(); }
             catch (Exception error)
             {
-                throw new IOException("Windows Audio를 다시 시작하지 못했습니다. 제거 기록은 보존했습니다. "
+                throw new IOException("Windows Audio를 다시 시작하지 못했습니다. 설치 작업 기록은 보존했습니다. "
                     + error.Message, cleanup);
             }
             // At most one retry, using the same verified pending journal.
             remove();
+            return true;
         }
     }
 
@@ -212,11 +215,11 @@ internal static partial class Setup
     }
 
 
-    private static void ShowCompletion(string action)
+    private static void ShowCompletion(string action, bool updated)
     {
         if (action == "--install")
         {
-            Console.WriteLine("G321 앱과 EQ 효과를 등록했습니다. G321을 재생 장치로 선택하고 실제 소리를 확인하세요.");
+            Console.WriteLine(updated ? "G321 Control 업데이트를 확인했습니다. 개인 프리셋은 유지됩니다." : "G321 앱과 EQ 효과를 등록했습니다. G321을 재생 장치로 선택하고 실제 소리를 확인하세요.");
             Console.WriteLine(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
                 @"G321 Control\App\g321-control-gui.exe"));
         }
@@ -226,7 +229,7 @@ internal static partial class Setup
     private static string PromptAction()
     {
         Console.WriteLine(RecoveryOnly ? "G321 Control | preview.4 제거 복구" : "G321 Control | EQ 직접 등록 시험판");
-        Console.WriteLine(RecoveryOnly ? "1. 파일 검사   2. preview.4 제거   0. 닫기" : "1. 설치 전 확인   2. 설치   3. 제거   0. 닫기");
+        Console.WriteLine(RecoveryOnly ? "1. 파일 검사   2. preview.4 제거   0. 닫기" : "1. 설치 전 확인   2. 설치 / 업데이트   3. 제거   0. 닫기");
         if (HasPreview6Recovery()) Console.WriteLine("4. preview.6 제거 복구");
         Console.Write("번호를 입력하세요: ");
         switch ((Console.ReadLine() ?? "").Trim())
