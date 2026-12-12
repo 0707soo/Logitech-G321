@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "bands": [
+    {
+      "kind": "Peak",
+      "hz": 250,
+      "gain_db": -3,
+      "q": 0.9,
+      "enabled": true
+    },
+    {
+      "kind": "Peak",
+      "hz": 500,
+      "gain_db": -2,
+      "q": 1,
+      "enabled": true
+    },
+    {
+      "kind": "Peak",
+      "hz": 2500,
+      "gain_db": 2.5,
+      "q": 1,
+      "enabled": true
+    },
+    {
+      "kind": "Peak",
+      "hz": 4000,
+      "gain_db": 3,
+      "q": 1.2,
+      "enabled": true
+    },
+    {
+      "kind": "HighShelf",
+      "hz": 8000,
+      "gain_db": 2,
+      "q": 0.7,
+      "enabled": true
+    }
+  ],
+  "preamp": {
+    "Manual": -5
+  },
+  "bypass": false
+}

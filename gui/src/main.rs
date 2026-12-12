@@ -1,15 +1,17 @@
 #![windows_subsystem = "windows"]
 // Win32 delivers all dialog/control calls on the owning UI thread.
 #![allow(unsafe_op_in_unsafe_fn)]
+mod device_notice;
 mod endpoint;
 mod graph;
 mod presets;
+mod tray;
 use g321_peq::{Filter, Kind, MAX_FILTERS, Plan, Preamp};
 use g321_settings::Settings;
 use presets::Library;
 use std::{
-    cell::RefCell,
-    path::PathBuf,
+    cell::{Cell, RefCell},
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::mpsc::{self, Receiver},
 };
@@ -25,6 +27,12 @@ use windows_sys::Win32::{
     },
 };
 const READY: u32 = WM_APP + 1;
+const POLL: usize = 1;
+const PREVIEW: usize = 2;
+const RECONNECT: usize = 3;
+const RETRY: usize = 4;
+const POLL_READY: usize = 5;
+
 const KINDS: [Kind; 5] = [
     Kind::Peak,
     Kind::LowShelf,
@@ -79,27 +87,122 @@ unsafe fn confirm(h: HWND, msg: &str) -> bool {
     ) == IDYES
 }
 
+// Tray callbacks (including the popup menu) and modal dialogs can pump
+// messages recursively. Defer updates instead of borrowing the editor twice.
+thread_local! {
+    static TRAY: RefCell<tray::Tray> = RefCell::new(tray::Tray::default());
+    static NEXT_ICON: Cell<Option<tray::Battery>> = const { Cell::new(None) };
+    static DEVICE_CHANGED: Cell<bool> = const { Cell::new(false) };
+}
+unsafe fn update_icon(h: HWND, battery: tray::Battery) {
+    NEXT_ICON.set(Some(battery));
+    TRAY.with(|t| {
+        if let Ok(mut tray) = t.try_borrow_mut()
+            && let Some(icon) = NEXT_ICON.take()
+        {
+            tray.update(h, icon);
+        }
+    });
+}
+
+// All three sources (PC, file, endpoint) share the same validated v1 schema.
+// Compare values rather than a preset name, which need not be unique.
+fn same(a: &Settings, b: &Settings) -> bool {
+    matches!(
+        (serde_json::to_value(a), serde_json::to_value(b)),
+        (Ok(x), Ok(y)) if x == y
+    )
+}
+
+fn local_name(name: &str) -> String {
+    format!("내 프리셋 / {name}")
+}
+
+fn imported_name(path: &Path, kind: &str) -> String {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    format!("{kind} / {stem}")
+}
+
 struct Health {
-    battery: String,
+    battery: g321_control::Battery,
     endpoint: Result<endpoint::Endpoint, String>,
 }
 struct Editor {
+    // lib.current and lib.named only change in explicit save operations.
     lib: Library,
+    working: Settings,
+    baseline: Settings,
+    source: String,
+    invalid: bool,
     selected: usize,
     plan: Plan,
     pending: Option<Receiver<Health>>,
+    endpoint: Option<Result<endpoint::Endpoint, String>>,
+    notice: Option<device_notice::Registration>,
 }
 impl Editor {
-    unsafe fn render(&self, h: HWND) {
-        let s = &self.lib.current;
-        check(h, 207, s.bypass);
-        check(h, 206, matches!(s.preamp, Preamp::Auto));
-        let preamp_label = match s.preamp {
-            Preamp::Auto => format!("{:.2}", self.plan.preamp_db()),
-            Preamp::Manual(db) => db.to_string(),
+    // Older PC saves contain the EQ but not its name. Never imply we know
+    // which preset was loaded when more than one has identical values.
+    fn initial_source(lib: &Library) -> String {
+        if !lib.saved {
+            return "Presence + Treble".into();
+        }
+        let mut names = lib
+            .named
+            .iter()
+            .filter(|(_, s)| same(s, &lib.current))
+            .map(|(n, _)| local_name(n))
+            .chain(
+                lib.portable
+                    .iter()
+                    .filter(|(_, s)| same(s, &lib.current))
+                    .map(|(n, _)| n.clone()),
+            );
+        match (names.next(), names.next()) {
+            (Some(name), None) => name,
+            _ => "이 PC에 저장한 설정".into(),
+        }
+    }
+    fn pc_matches(&self, s: &Settings) -> bool {
+        self.lib.saved && same(s, &self.lib.current)
+    }
+    unsafe fn summary(&self, h: HWND) {
+        let changed = self.invalid || !same(&self.working, &self.baseline);
+        let marker = if self.invalid {
+            "입력 확인 필요 · "
+        } else if changed {
+            "수정됨 · "
+        } else {
+            ""
         };
-        text(h, 205, &preamp_label);
-        enable(h, 205, matches!(s.preamp, Preamp::Manual(_)));
+        text(h, 231, &format!("편집 중: {marker}{}", self.source));
+        enable(h, 233, changed);
+        let pc = if self.invalid {
+            "입력 확인 필요"
+        } else if self.pc_matches(&self.working) {
+            "저장됨"
+        } else {
+            "저장 안 됨"
+        };
+        let output = match &self.endpoint {
+            None => "확인 중",
+            Some(Err(_)) => "확인 불가",
+            Some(Ok(ep)) => match &ep.saved {
+                Err(_) => "저장값 읽기 실패",
+                Ok(None) => "저장값 없음",
+                Ok(Some(_)) if self.invalid => "비교 대기",
+                Ok(Some(s)) if same(s, &self.working) => "저장값과 일치",
+                Ok(Some(_)) => "저장값과 다름",
+            },
+        };
+        text(
+            h,
+            232,
+            &format!("이 PC: {pc}     |     G321 출력: {output}"),
+        );
+    }
+    unsafe fn filter_list(&self, h: HWND) {
+        let s = &self.working;
         entries(
             h,
             209,
@@ -113,6 +216,19 @@ impl Editor {
             }),
             self.selected,
         );
+    }
+    unsafe fn render(&self, h: HWND) {
+        let s = &self.working;
+        check(h, 207, s.bypass);
+        check(h, 230, !s.bypass);
+        check(h, 206, matches!(s.preamp, Preamp::Auto));
+        let preamp_label = match s.preamp {
+            Preamp::Auto => format!("{:.2}", self.plan.preamp_db()),
+            Preamp::Manual(db) => db.to_string(),
+        };
+        text(h, 205, &preamp_label);
+        enable(h, 205, matches!(s.preamp, Preamp::Manual(_)));
+        self.filter_list(h);
         for id in [209, 211, 212, 213, 214, 215, 216] {
             enable(h, id, !s.bands.is_empty());
         }
@@ -132,12 +248,14 @@ impl Editor {
             for id in [214, 215, 216] {
                 text(h, id, "");
             }
+            send(h, 213, CB_SETCURSEL, usize::MAX, 0);
             check(h, 212, false);
         }
+        self.summary(h);
         InvalidateRect(GetDlgItem(h, 204), null(), 0);
     }
     unsafe fn draft(&self, h: HWND) -> Result<Settings, String> {
-        let mut s = self.lib.current.clone();
+        let mut s = self.working.clone();
         let num = |id| {
             read(h, id)
                 .trim()
@@ -156,30 +274,185 @@ impl Editor {
                 .ok_or("필터 종류를 선택하세요.")?;
             f.enabled = checked(h, 212);
             f.hz = num(214)?;
-            f.gain_db = num(215)?;
+            if !matches!(f.kind, Kind::LowPass | Kind::HighPass) {
+                f.gain_db = num(215)?;
+            }
             f.q = num(216)?;
         }
-        s.validate()?;
         Ok(s)
     }
-    unsafe fn accept(&mut self, h: HWND, s: Settings) -> Result<(), String> {
-        let plan = s.plan(48000).map_err(|e| e.to_string())?;
-        let old = std::mem::replace(&mut self.lib.current, s);
+    fn set_working(&mut self, s: Settings) -> Result<(), String> {
+        // Every draft originates from a validated v1 snapshot. Reuse the
+        // validation plan for painting, including expensive automatic preamp.
+        let plan = Plan::new(48000, &s.bands, s.preamp).map_err(|e| e.to_string())?;
+        self.working = s;
+        self.plan = plan;
+        self.invalid = false;
+        self.selected = self
+            .selected
+            .min(self.working.bands.len().saturating_sub(1));
+        Ok(())
+    }
+    unsafe fn update_draft(&mut self, h: HWND) -> Result<(), String> {
+        KillTimer(h, PREVIEW);
+        let draft = self.draft(h).and_then(|s| self.set_working(s));
+        self.invalid = draft.is_err();
+        self.summary(h);
+        draft?;
+        // Do not rewrite active edit controls while the user types.
+        if matches!(self.working.preamp, Preamp::Auto) {
+            text(h, 205, &format!("{:.2}", self.plan.preamp_db()));
+        }
+        self.filter_list(h);
+        InvalidateRect(GetDlgItem(h, 204), null(), 0);
+        Ok(())
+    }
+    unsafe fn preview(&mut self, h: HWND) {
+        match self.update_draft(h) {
+            Ok(()) => text(
+                h,
+                224,
+                "미리보기 중 · PC와 G321 출력에 자동으로 저장되지 않습니다.",
+            ),
+            Err(e) => text(h, 224, &format!("{e} 마지막 유효한 그래프를 표시합니다.")),
+        }
+    }
+    unsafe fn can_discard(&self, h: HWND, closing: bool) -> bool {
+        if let Ok(s) = self.draft(h)
+            && (same(&s, &self.baseline) || self.pc_matches(&s))
+        {
+            return true;
+        }
+        if closing && (IsIconic(h) != 0 || IsWindowVisible(h) == 0) {
+            ShowWindow(h, SW_RESTORE);
+            SetForegroundWindow(h);
+        }
+        confirm(
+            h,
+            if closing {
+                "이 PC에 저장하지 않은 변경 사항을 버리고 종료할까요?"
+            } else {
+                "저장하지 않은 변경 사항을 버리고 새 설정을 불러올까요?"
+            },
+        )
+    }
+    unsafe fn load(
+        &mut self,
+        h: HWND,
+        s: Settings,
+        source: String,
+        named: Option<&str>,
+    ) -> Result<bool, String> {
+        if !self.can_discard(h, false) {
+            return Ok(false);
+        }
+        KillTimer(h, PREVIEW);
+        self.set_working(s)?;
+        self.baseline = self.working.clone();
+        self.source = source;
+        self.selected = 0;
+        self.render(h);
+        text(h, 229, named.unwrap_or_default());
+        text(
+            h,
+            224,
+            "편집기에 불러왔습니다. 새 이름으로 저장하면 내 프리셋이 추가됩니다.",
+        );
+        Ok(true)
+    }
+    fn save_pc(&mut self) -> Result<(), String> {
+        let old = std::mem::replace(&mut self.lib.current, self.working.clone());
         if let Err(e) = self.lib.save() {
             self.lib.current = old;
             return Err(e);
         }
-        self.plan = plan;
-        self.selected = self
-            .selected
-            .min(self.lib.current.bands.len().saturating_sub(1));
-        self.render(h);
-        text(h, 224, "편집 설정을 이 PC에 저장했습니다.");
+        self.lib.saved = true;
         Ok(())
     }
+    fn preset_choices(&self) -> impl Iterator<Item = (bool, &String)> {
+        self.lib
+            .named
+            .keys()
+            .map(|n| (false, n))
+            .chain(self.lib.portable.keys().map(|n| (true, n)))
+    }
+    unsafe fn preset_key(&self, h: HWND) -> Option<(bool, String)> {
+        let index = send(h, 217, LB_GETCURSEL, 0, 0);
+        if index < 0 {
+            return None;
+        }
+        self.preset_choices()
+            .nth(index as usize)
+            .map(|(p, n)| (p, n.clone()))
+    }
+    unsafe fn preset_list(&self, h: HWND, selected: Option<(bool, String)>) {
+        send(h, 217, LB_RESETCONTENT, 0, 0);
+        let mut select = None;
+        for (i, (portable, name)) in self.preset_choices().enumerate() {
+            let section = if portable { "파일" } else { "내 프리셋" };
+            send(
+                h,
+                217,
+                LB_ADDSTRING,
+                0,
+                wide(&format!("{section} · {name}")).as_ptr() as isize,
+            );
+            if selected
+                .as_ref()
+                .is_some_and(|(p, n)| *p == portable && n == name)
+            {
+                select = Some(i);
+            }
+        }
+        if let Some(index) = select {
+            send(h, 217, LB_SETCURSEL, index, 0);
+        }
+        enable(h, 218, select.is_some());
+        enable(
+            h,
+            220,
+            select.is_some() && selected.as_ref().is_some_and(|(p, _)| !p),
+        );
+    }
+    unsafe fn scan_presets(&mut self, h: HWND, report: bool) -> Result<(), String> {
+        let selected = self.preset_key(h);
+        let old = self.lib.portable.keys().cloned().collect::<Vec<_>>();
+        let warnings = self.lib.refresh_portable()?;
+        if report || self.lib.portable.keys().ne(old.iter()) {
+            self.preset_list(h, selected);
+        }
+        if report {
+            let folder = self
+                .lib
+                .folders()
+                .last()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let mut msg = format!(
+                "파일 프리셋 {}개 · 사용자 폴더: {folder}",
+                self.lib.portable.len()
+            );
+            if let Some(warning) = warnings.first() {
+                msg = format!("일부 파일 제외: {warning}");
+            }
+            text(h, 224, &msg);
+        }
+        Ok(())
+    }
+    unsafe fn invalidate_device(&mut self, h: HWND) {
+        // The receiver belongs to one device generation only. Late READY
+        // messages can only poll the latest receiver, never resurrect old data.
+        self.pending = None;
+        self.endpoint = None;
+        enable(h, 225, false);
+        text(h, 201, "연결 상태 및 배터리 조회 중…");
+        text(h, 203, "재생 장치 조회 중…");
+        update_icon(h, tray::Battery::Unknown);
+        self.summary(h);
+    }
     unsafe fn refresh(&mut self, h: HWND) {
-        self.health(h);
         if self.pending.is_some() {
+            self.health(h);
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -194,163 +467,298 @@ impl Editor {
             } else {
                 Err("Core Audio 초기화 오류".into())
             };
-            let _ = tx.send(Health {
-                endpoint,
-                battery: g321_control::battery_status(),
-            });
-            unsafe {
-                PostMessageW(hwnd as HWND, READY, 0, 0);
+            if tx
+                .send(Health {
+                    endpoint,
+                    battery: g321_control::read_battery(),
+                })
+                .is_ok()
+            {
+                unsafe {
+                    PostMessageW(hwnd as HWND, READY, 0, 0);
+                }
             }
         });
     }
     unsafe fn health(&mut self, h: HWND) {
-        if let Some(rx) = self.pending.as_ref()
-            && let Ok(v) = rx.try_recv()
-        {
-            self.pending = None;
-            text(h, 201, &v.battery);
-            let bound = v.endpoint.as_ref().is_ok_and(|e| e.bound);
-            enable(h, 225, bound);
-            text(
-                h,
-                203,
-                &match v.endpoint {
-                    Ok(_) if bound => {
-                        "G321 APO 등록됨 · 오디오 엔진 로드 및 실제 출력 미검증".into()
-                    }
-                    Ok(_) => "G321 재생 장치 · APO 미등록 · 실제 출력 EQ 미적용".into(),
-                    Err(e) => format!("APO 상태 확인 불가 · {e}"),
-                },
-            );
+        let Some(rx) = &self.pending else {
+            return;
+        };
+        let v = match rx.try_recv() {
+            Ok(v) => v,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.invalidate_device(h);
+                self.endpoint = Some(Err("조회 실패".into()));
+                text(h, 201, "배터리 조회 실패");
+                text(h, 203, "재생 장치 조회 실패 · 상태를 새로 고치세요.");
+                self.summary(h);
+                return;
+            }
+        };
+        self.pending = None;
+        text(h, 201, &v.battery.to_string());
+        update_icon(h, tray::Battery::from(&v.battery));
+        let bound = v.endpoint.as_ref().is_ok_and(|e| e.bound);
+        enable(h, 225, bound);
+        text(
+            h,
+            203,
+            &match &v.endpoint {
+                Ok(_) if bound => {
+                    "G321 APO 등록됨 · 실제 소리에 EQ가 적용됐는지는 확인할 수 없습니다.".into()
+                }
+                Ok(_) => "G321 재생 장치 · APO 미등록 · 이 PC에서만 편집할 수 있습니다.".into(),
+                Err(e) => format!("재생 장치: {e} · 이 PC에서 편집 가능"),
+            },
+        );
+        self.endpoint = Some(v.endpoint);
+        self.summary(h);
+    }
+    unsafe fn publish(&mut self, h: HWND) -> Result<(), String> {
+        self.update_draft(h)?;
+        let Some(Ok(ep)) = &mut self.endpoint else {
+            return Err("G321 재생 장치를 먼저 확인하세요.".into());
+        };
+        if !ep.bound {
+            return Err("G321 출력에 APO가 등록되지 않았습니다.".into());
         }
+        if ep.saved.is_err()
+            && !confirm(
+                h,
+                "기존 G321 출력 설정을 읽지 못했습니다. 현재 편집값으로 덮어쓸까요?",
+            )
+        {
+            return Ok(());
+        }
+        if DEVICE_CHANGED.get() {
+            return Err("장치 연결이 바뀌었습니다. 상태 확인 후 다시 저장하세요.".into());
+        }
+        // A pre-write snapshot must not overwrite the verified result.
+        self.pending = None;
+        if let Err(e) = endpoint::publish_to(&ep.id, &self.working) {
+            self.invalidate_device(h);
+            self.refresh(h);
+            return Err(e);
+        }
+        ep.saved = Ok(Some(self.working.clone()));
+        self.summary(h);
+        text(
+            h,
+            224,
+            "G321 출력에 설정을 저장했습니다. 실제 소리에 반영됐는지는 확인할 수 없습니다.",
+        );
+        Ok(())
     }
     unsafe fn command(&mut self, h: HWND, id: i32, code: u32) -> Result<(), String> {
         match (id, code) {
             (202, 0) => self.refresh(h),
+            (205 | 214 | 215 | 216, EN_CHANGE) => {
+                // Coalesce rapid keystrokes. Explicit actions always read the
+                // controls synchronously, even before this timer fires.
+                enable(h, 233, true);
+                SetTimer(h, PREVIEW, 100, None);
+            }
             (209, CBN_SELCHANGE) => {
                 let next = send(h, 209, CB_GETCURSEL, 0, 0) as usize;
-                match self.draft(h) {
-                    Ok(s) => {
-                        self.accept(h, s)?;
-                        self.selected = next;
-                        self.render(h);
-                    }
-                    Err(e) => {
-                        send(h, 209, CB_SETCURSEL, self.selected, 0);
-                        return Err(e);
-                    }
+                if let Err(e) = self.update_draft(h) {
+                    send(h, 209, CB_SETCURSEL, self.selected, 0);
+                    return Err(e);
+                }
+                if next < self.working.bands.len() {
+                    self.selected = next;
+                    self.render(h);
                 }
             }
             (213, CBN_SELCHANGE) => {
-                enable(h, 215, send(h, 213, CB_GETCURSEL, 0, 0) < 3);
-            }
-            (206 | 207 | 208 | 212, 0) => {
-                let s = self.draft(h)?;
-                self.accept(h, s)?;
-            }
-            (210, 0) => {
-                let mut s = self.draft(h)?;
-                if s.bands.len() >= MAX_FILTERS {
-                    return Err("필터는 최대 10개입니다.".into());
+                let has_gain = send(h, 213, CB_GETCURSEL, 0, 0) < 3;
+                if !has_gain && let Some(f) = self.working.bands.get(self.selected) {
+                    text(h, 215, &f.gain_db.to_string());
                 }
-                s.bands.push(Filter {
-                    kind: Kind::Peak,
-                    hz: 1000.,
-                    gain_db: 0.,
-                    q: 1.,
-                    enabled: true,
-                });
-                self.accept(h, s)?;
-                self.selected = self.lib.current.bands.len() - 1;
-                self.render(h);
+                enable(h, 215, has_gain);
+                self.preview(h);
             }
-            (211, 0) => {
-                let mut s = self.draft(h)?;
-                if self.selected < s.bands.len() {
-                    s.bands.remove(self.selected);
-                    self.accept(h, s)?;
-                }
+            (206 | 207 | 230 | 212, 0) => {
+                enable(h, 205, !checked(h, 206));
+                self.preview(h);
             }
-            (218, 0) => {
-                let name = read(h, 217);
-                let s = self
-                    .lib
-                    .named
-                    .get(name.trim())
-                    .ok_or("저장된 프리셋을 선택하세요.")?
-                    .clone();
-                self.accept(h, s)?;
-            }
-            (219 | 220, 0) => {
-                let name = read(h, 217).trim().to_owned();
-                if name.is_empty() || name.chars().count() > 64 {
-                    return Err("프리셋 이름은 1~64자로 입력하세요.".into());
-                }
-                if id == 219 {
-                    let s = self.draft(h)?;
-                    if self.lib.named.contains_key(&name)
-                        && !confirm(h, "같은 이름의 프리셋을 덮어쓸까요?")
-                    {
-                        return Ok(());
-                    }
-                    let old = self.lib.named.insert(name.clone(), s.clone());
-                    if let Err(e) = self.accept(h, s) {
-                        self.lib.named.remove(&name);
-                        if let Some(p) = old {
-                            self.lib.named.insert(name, p);
-                        }
-                        return Err(e);
-                    }
-                } else {
-                    if !self.lib.named.contains_key(&name) {
-                        return Err("삭제할 프리셋을 선택하세요.".into());
-                    }
-                    if !confirm(h, "선택한 프리셋을 삭제할까요?") {
-                        return Ok(());
-                    }
-                    let old = self.lib.named.remove(&name).unwrap();
-                    if let Err(e) = self.lib.save() {
-                        self.lib.named.insert(name, old);
-                        return Err(e);
-                    }
-                }
-                let sel = self.lib.named.keys().position(|s| s == &name).unwrap_or(0);
-                entries(h, 217, self.lib.named.keys().cloned(), sel);
+            (208, 0) => {
+                self.update_draft(h)?;
+                self.save_pc()?;
+                self.summary(h);
                 text(
                     h,
                     224,
-                    if id == 219 {
-                        "프리셋 저장 완료"
-                    } else {
-                        "프리셋 삭제 완료"
-                    },
+                    "편집값을 이 PC에 저장했습니다. 프리셋 원본과 G321 출력은 변경하지 않았습니다.",
                 );
             }
-            (221, 0) => {
-                if let Some(path) = pick(h) {
-                    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-                    let s = presets::import(
-                        std::str::from_utf8(&bytes).map_err(|_| "UTF-8 텍스트가 필요합니다.")?,
-                    )?;
-                    self.accept(h, s)?;
+            (210 | 211, 0) => {
+                let mut s = self.draft(h)?;
+                if id == 210 {
+                    if s.bands.len() >= MAX_FILTERS {
+                        return Err("필터는 최대 10개입니다.".into());
+                    }
+                    s.bands.push(Filter {
+                        kind: Kind::Peak,
+                        hz: 1000.,
+                        gain_db: 0.,
+                        q: 1.,
+                        enabled: true,
+                    });
+                } else if self.selected < s.bands.len() {
+                    s.bands.remove(self.selected);
                 }
-            }
-            (222 | 223, 0) => {
-                let mut s = Settings::default();
-                if id == 223 {
-                    s.bands.clear();
-                    s.preamp = Preamp::Manual(0.);
+                self.set_working(s)?;
+                KillTimer(h, PREVIEW);
+                if id == 210 {
+                    self.selected = self.working.bands.len() - 1;
                 }
-                self.accept(h, s)?;
-            }
-            (225, 0) => {
-                let s = self.draft(h)?;
-                self.accept(h, s)?;
-                endpoint::publish(&self.lib.current)?;
+                self.render(h);
                 text(
                     h,
                     224,
-                    "장치 설정 저장 완료 · APO 재초기화 후 로드 예정, 실제 출력 미검증",
+                    "필터를 편집했습니다. 설정을 유지하려면 이 PC에 저장하세요.",
+                );
+            }
+            (217, LBN_SELCHANGE) => {
+                if let Some((portable, _)) = self.preset_key(h) {
+                    enable(h, 218, true);
+                    enable(h, 220, !portable);
+                }
+            }
+            (218, 0) | (217, LBN_DBLCLK) => {
+                let (portable, name) = self.preset_key(h).ok_or("불러올 프리셋을 선택하세요.")?;
+                let map = if portable {
+                    &self.lib.portable
+                } else {
+                    &self.lib.named
+                };
+                let s = map
+                    .get(&name)
+                    .ok_or("프리셋 목록을 다시 검색하세요.")?
+                    .clone();
+                if portable {
+                    self.load(h, s, name, None)?;
+                } else {
+                    self.load(h, s, local_name(&name), Some(&name))?;
+                }
+            }
+            (219, 0) => {
+                let name = read(h, 229).trim().to_owned();
+                if name.is_empty()
+                    || name.chars().count() > 64
+                    || name.chars().any(char::is_control)
+                {
+                    return Err("프리셋 이름은 1~64자로 입력하세요.".into());
+                }
+                self.update_draft(h)?;
+                if self.lib.named.contains_key(&name)
+                    && !confirm(h, &format!("내 프리셋 ‘{name}’을 덮어쓸까요?"))
+                {
+                    return Ok(());
+                }
+                let old = self.lib.named.insert(name.clone(), self.working.clone());
+                if let Err(e) = self.save_pc() {
+                    self.lib.named.remove(&name);
+                    if let Some(p) = old {
+                        self.lib.named.insert(name, p);
+                    }
+                    return Err(e);
+                }
+                self.baseline = self.working.clone();
+                self.source = local_name(&name);
+                text(h, 229, &name);
+                self.preset_list(h, Some((false, name)));
+                self.summary(h);
+                text(h, 224, "내 프리셋과 이 PC의 편집값을 저장했습니다.");
+            }
+            (220, 0) => {
+                let name = self
+                    .preset_key(h)
+                    .filter(|(p, _)| !p)
+                    .ok_or("삭제할 내 프리셋을 선택하세요.")?
+                    .1;
+                if !confirm(h, &format!("내 프리셋 ‘{name}’을 삭제할까요?")) {
+                    return Ok(());
+                }
+                let old = self
+                    .lib
+                    .named
+                    .remove(&name)
+                    .ok_or("프리셋 목록을 다시 확인하세요.")?;
+                if let Err(e) = self.lib.save() {
+                    self.lib.named.insert(name, old);
+                    return Err(e);
+                }
+                if self.source == local_name(&name) {
+                    self.source = format!("삭제한 프리셋 / {name}");
+                }
+                if read(h, 229).trim() == name {
+                    text(h, 229, "");
+                }
+                self.preset_list(h, None);
+                self.summary(h);
+                text(h, 224, "프리셋 삭제 완료");
+            }
+            (221 | 226, 0) => {
+                let json = id == 226;
+                if let Some(path) = pick(h, json, false) {
+                    let s = if json {
+                        presets::load_json(&path)?
+                    } else {
+                        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                        presets::import(
+                            std::str::from_utf8(&bytes)
+                                .map_err(|_| "UTF-8 텍스트가 필요합니다.")?,
+                        )?
+                    };
+                    let source = imported_name(&path, if json { "JSON" } else { "AutoEQ" });
+                    if self.load(h, s, source, None)? {
+                        self.preset_list(h, None);
+                    }
+                }
+            }
+            (227, 0) => {
+                self.update_draft(h)?;
+                if let Some(path) = pick(h, true, true) {
+                    presets::save_json(&path, &self.working)?;
+                    self.scan_presets(h, false)?;
+                    text(h, 224, "편집값을 새 JSON 파일로 내보냈습니다.");
+                }
+            }
+            (228, 0) => {
+                self.scan_presets(h, true)?;
+            }
+            (222 | 223, 0) => {
+                let name = if id == 222 {
+                    "Presence + Treble"
+                } else {
+                    "Default"
+                };
+                let key = format!("실행 폴더 / {name}");
+                let s = self
+                    .lib
+                    .portable
+                    .get(&key)
+                    .ok_or_else(|| {
+                        format!(
+                            "기본 프리셋 ‘{name}’을 불러올 수 없습니다. JSON 파일을 확인하세요."
+                        )
+                    })?
+                    .clone();
+                if self.load(h, s, key.clone(), None)? {
+                    self.preset_list(h, Some((true, key)));
+                }
+            }
+            (225, 0) => self.publish(h)?,
+            (233, 0) => {
+                KillTimer(h, PREVIEW);
+                self.set_working(self.baseline.clone())?;
+                self.render(h);
+                text(
+                    h,
+                    224,
+                    "불러왔을 때의 값으로 되돌렸습니다. 저장된 설정은 바뀌지 않습니다.",
                 );
             }
             _ => {}
@@ -358,20 +766,39 @@ impl Editor {
         Ok(())
     }
 }
-unsafe fn pick(h: HWND) -> Option<PathBuf> {
+unsafe fn pick(h: HWND, json: bool, save: bool) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     let mut buf = [0u16; 32768];
-    let filter = wide("AutoEQ 텍스트 (*.txt)\0*.txt\0모든 파일\0*.*\0");
+    let filter = wide(if json {
+        "프리셋 JSON (*.json)\0*.json\0"
+    } else {
+        "AutoEQ 텍스트 (*.txt)\0*.txt\0모든 파일\0*.*\0"
+    });
+    let ext = wide(if json { "json" } else { "txt" });
+    let title = wide(if save {
+        "새 JSON 파일로 내보내기"
+    } else if json {
+        "JSON 프리셋 가져오기"
+    } else {
+        "AutoEQ 텍스트 가져오기"
+    });
     let mut of = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: h,
+        lpstrTitle: title.as_ptr(),
         lpstrFilter: filter.as_ptr(),
         lpstrFile: buf.as_mut_ptr(),
         nMaxFile: buf.len() as u32,
-        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+        lpstrDefExt: ext.as_ptr(),
+        Flags: OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | if save { 0 } else { OFN_FILEMUSTEXIST },
         ..Default::default()
     };
-    if GetOpenFileNameW(&mut of) == 0 {
+    let ok = if save {
+        GetSaveFileNameW(&mut of)
+    } else {
+        GetOpenFileNameW(&mut of)
+    };
+    if ok == 0 {
         return None;
     }
     Some(std::ffi::OsString::from_wide(&buf[..buf.iter().position(|v| *v == 0)?]).into())
@@ -384,26 +811,83 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: usize, l: isize) -> isize
     if state.is_null() {
         return 0;
     }
+    let handled = TRAY.with(|t| {
+        let Ok(mut tray) = t.try_borrow_mut() else {
+            return false;
+        };
+        let handled = tray.handle(h, msg, w, l);
+        if let Some(icon) = NEXT_ICON.take() {
+            tray.update(h, icon);
+        }
+        handled
+    });
+    if handled {
+        return 1;
+    }
+    if msg == WM_DEVICECHANGE && device_notice::should_refresh(w, l) {
+        // A modal dialog may own the editor borrow. Block writes immediately
+        // and invalidate pending replies on the very next usable dispatch.
+        DEVICE_CHANGED.set(true);
+        enable(h, 225, false);
+        SetTimer(h, RECONNECT, 500, None);
+        SetTimer(h, RETRY, 2500, None);
+    }
     let Ok(mut editor) = (*state).try_borrow_mut() else {
+        if msg == READY {
+            SetTimer(h, POLL_READY, 100, None);
+        }
         return 0;
     };
+    if DEVICE_CHANGED.replace(false) {
+        editor.invalidate_device(h);
+    }
     match msg {
         WM_INITDIALOG => {
             entries(h, 213, LABELS.iter().map(|s| s.to_string()), 0);
-            entries(h, 217, editor.lib.named.keys().cloned(), 0);
+            let selected = editor
+                .preset_choices()
+                .find(|(portable, name)| {
+                    if *portable {
+                        editor.source == **name
+                    } else {
+                        editor.source == local_name(name)
+                    }
+                })
+                .map(|(p, n)| (p, n.clone()));
+            if let Some((false, name)) = &selected {
+                text(h, 229, name);
+            }
+            editor.preset_list(h, selected);
+            if let Some(w) = editor.lib.warnings.first() {
+                text(h, 224, &format!("일부 프리셋 제외: {w}"));
+            }
             editor.render(h);
             enable(h, 225, false);
+            editor.notice = device_notice::Registration::new(h);
+            update_icon(h, tray::Battery::Unknown);
             editor.refresh(h);
-            SetTimer(h, 1, 120000, None);
+            SetTimer(h, POLL, 120000, None);
             1
         }
-        WM_TIMER => {
-            if IsIconic(h) == 0 {
-                editor.refresh(h);
+        WM_TIMER if w == POLL => {
+            // Keep the tray battery current, even with the window hidden.
+            editor.refresh(h);
+            if IsIconic(h) == 0 && IsWindowVisible(h) != 0 {
+                let _ = editor.scan_presets(h, false);
             }
             1
         }
-        READY => {
+        WM_TIMER if w == PREVIEW => {
+            editor.preview(h);
+            1
+        }
+        WM_TIMER if w == RECONNECT || w == RETRY => {
+            KillTimer(h, w);
+            editor.refresh(h);
+            1
+        }
+        READY | WM_TIMER if msg == READY || w == POLL_READY => {
+            KillTimer(h, POLL_READY);
             editor.health(h);
             1
         }
@@ -411,29 +895,25 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: usize, l: isize) -> isize
             graph::draw(
                 &*(l as *const DRAWITEMSTRUCT),
                 &editor.plan,
-                editor.lib.current.bypass,
+                editor.working.bypass,
             );
             1
         }
         WM_COMMAND if w & 65535 != IDCANCEL as usize => {
             if let Err(err) = editor.command(h, (w & 65535) as i32, (w >> 16) as u32) {
-                if matches!(w & 65535, 206 | 207 | 212) {
-                    let s = &editor.lib.current;
-                    check(h, 206, matches!(s.preamp, Preamp::Auto));
-                    check(h, 207, s.bypass);
-                    check(
-                        h,
-                        212,
-                        s.bands.get(editor.selected).is_some_and(|f| f.enabled),
-                    );
-                }
                 text(h, 224, &err);
             }
             1
         }
         WM_CLOSE | WM_COMMAND => {
-            KillTimer(h, 1);
-            EndDialog(h, 0);
+            if editor.can_discard(h, true) {
+                for timer in [POLL, PREVIEW, RECONNECT, RETRY, POLL_READY] {
+                    KillTimer(h, timer);
+                }
+                editor.pending = None;
+                editor.notice = None;
+                EndDialog(h, 0);
+            }
             1
         }
         _ => 0,
@@ -446,6 +926,12 @@ fn main() {
         let result = Library::open().and_then(|lib| {
             let plan = lib.current.plan(48000).map_err(|e| e.to_string())?;
             let editor = RefCell::new(Editor {
+                working: lib.current.clone(),
+                baseline: lib.current.clone(),
+                source: Editor::initial_source(&lib),
+                invalid: false,
+                endpoint: None,
+                notice: None,
                 lib,
                 selected: 0,
                 plan,

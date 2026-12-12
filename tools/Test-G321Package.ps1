@@ -1,6 +1,31 @@
-param([Parameter(Mandatory)][string]$Package)
+﻿param([Parameter(Mandatory)][string]$Package,[switch]$PresetsOnly)
 $ErrorActionPreference='Stop'
 $Package=(Resolve-Path -LiteralPath $Package).Path
+# Verify the exact preset files and recorded hashes in an extracted ZIP.
+$manifest=@{}
+foreach($line in Get-Content -Encoding UTF8 -LiteralPath (Join-Path $Package 'SHA256SUMS.txt')){
+    if($line -match '^([0-9a-f]{64})  (.+)$'){
+        $manifest[$Matches[2].Replace('\','/')]=$Matches[1]
+    }
+}
+foreach($name in @('Default','Presence + Treble','Bass Boost','Talking','Gaming')){
+    $relative='preset/'+$name+'.json'
+    $path=Join-Path $Package $relative
+    $data=Get-Content -Raw -Encoding UTF8 -LiteralPath $path | ConvertFrom-Json
+    if($data.version -ne 1 -or $null -eq $data.bands -or $null -eq $data.preamp -or $null -eq $data.bypass){
+        throw "Invalid bundled preset: $relative"
+    }
+    if($manifest[$relative] -ne (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash){
+        throw "Preset is missing from SHA256SUMS or changed: $relative"
+    }
+}
+$relative='preset/SOURCES.md'
+$path=Join-Path $Package $relative
+if(!(Test-Path -LiteralPath $path -PathType Leaf) -or !$manifest.ContainsKey($relative) -or
+    $manifest[$relative] -ne (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash){
+    throw "Missing or changed preset attribution: $relative"
+}
+if($PresetsOnly){'PASS: bundled preset JSON, attribution and SHA-256.';return}
 . (Join-Path $Package 'Manage-G321.ps1')
 $target=Get-Target
 if($target.PEQ){throw 'Unsigned rehearsal expects the baseline target.'}

@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$InfVerif,[Parameter(Mandatory)][string]$Inf2Cat)
+﻿param([Parameter(Mandatory)][string]$InfVerif,[Parameter(Mandatory)][string]$Inf2Cat)
 $ErrorActionPreference='Stop'
 $verify=(Resolve-Path -LiteralPath $InfVerif).Path
 $catalog=(Resolve-Path -LiteralPath $Inf2Cat).Path
@@ -12,6 +12,11 @@ try{
     Copy-Item target/release/g321_apo.dll (Join-Path $out 'component')
     Copy-Item package/Manage-G321.ps1,package/DEPLOYMENT.md,tools/Backup-G321.ps1,tools/Test-G321Recovery.ps1 $out
     Copy-Item target/release/g321-control-gui.exe,target/release/g321-control.exe,MILESTONES.md,DEVICE_PROTOCOL.md $out
+    $presetDir=New-Item -ItemType Directory -Path (Join-Path $out 'preset')
+    foreach($name in @('Default','Presence + Treble','Bass Boost','Talking','Gaming')){
+        Copy-Item -LiteralPath (Join-Path $project ('preset/'+$name+'.json')) -Destination $presetDir.FullName
+    }
+    Copy-Item -LiteralPath (Join-Path $project 'preset/SOURCES.md') -Destination $presetDir.FullName
     $readme=(Get-Content -Raw -Encoding UTF8 README.md).Replace('](package/DEPLOYMENT.md)','](DEPLOYMENT.md)')
     Set-Content -Encoding UTF8 -LiteralPath (Join-Path $out 'README.md') -Value $readme
     $metadata=& cargo metadata --locked --offline --format-version 1 --filter-platform x86_64-pc-windows-msvc
@@ -36,7 +41,7 @@ try{
     $sums=Get-ChildItem -LiteralPath $out -Recurse -File | Sort-Object FullName | ForEach-Object {
         ((Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()+'  '+$_.FullName.Substring($out.FullName.Length+1).Replace('\','/'))
     }
-    Set-Content -Encoding ASCII -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Value $sums
+    [IO.File]::WriteAllLines((Join-Path $out 'SHA256SUMS.txt'), [string[]]$sums, [Text.UTF8Encoding]::new($false))
     $zip=Join-Path $out.Parent.FullName 'G321-Control-Win10-x64-unsigned.zip'
     Compress-Archive -LiteralPath $out.FullName -DestinationPath $zip
     Get-Item -LiteralPath $zip
