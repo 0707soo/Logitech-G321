@@ -14,6 +14,12 @@ using Microsoft.Win32;
 
 internal static partial class Setup
 {
+#if PREVIEW4_RECOVERY
+    private static readonly bool RecoveryOnly = true;
+#else
+    private static readonly bool RecoveryOnly = false;
+#endif
+
     private const string ResourceName = "G321.Setup.Payload.zip";
     private const string ManifestName = "SHA256SUMS.txt";
     private const int FileLimit = 12 * 1024 * 1024;
@@ -38,7 +44,7 @@ internal static partial class Setup
             switch (action)
             {
                 case "--help":
-                    Console.WriteLine("--verify | --plan | --device-check | --self-test | --install | --remove");
+                    Console.WriteLine(RecoveryOnly ? "--verify | --plan | --self-test | --remove" : "--verify | --plan | --device-check | --self-test | --install | --remove");
                     return 0;
                 case "--self-test":
                     TestPayload();
@@ -54,7 +60,7 @@ internal static partial class Setup
                     ReadPayload();
                     Console.WriteLine("Windows 10 22H2 또는 Windows 11 24H2·25H2 x64와 G321 LIGHTSPEED USB 수신기 한 대가 필요합니다.");
                     Console.WriteLine("G321 출력에만 자체 EQ 효과를 등록합니다. 드라이버나 Windows 보호 설정은 변경하지 않습니다.");
-                    Console.WriteLine("이 단계에서는 설치하지 않았습니다.");
+                    Console.WriteLine(RecoveryOnly ? "이 복구 도구는 preview.4 제거만 지원합니다. 지금은 PC를 변경하지 않았습니다." : "이 단계에서는 설치하지 않았습니다.");
                     return 0;
                 case "--device-check":
                     CheckPlatform();
@@ -63,6 +69,8 @@ internal static partial class Setup
                     return 0;
                 case "--install":
                 case "--remove":
+                    if (RecoveryOnly && action == "--install")
+                        throw new InvalidOperationException("이 복구 도구는 preview.4 제거만 지원합니다.");
                     CheckPlatform();
                     Dictionary<string, byte[]> files = ReadPayload();
                     if (!Administrator())
@@ -135,14 +143,14 @@ internal static partial class Setup
 
     private static string PromptAction()
     {
-        Console.WriteLine("G321 Control | EQ 직접 등록 시험판");
-        Console.WriteLine("1. 설치 전 확인   2. 설치   3. 제거   0. 닫기");
+        Console.WriteLine(RecoveryOnly ? "G321 Control | preview.4 제거 복구" : "G321 Control | EQ 직접 등록 시험판");
+        Console.WriteLine(RecoveryOnly ? "1. 파일 검사   2. preview.4 제거   0. 닫기" : "1. 설치 전 확인   2. 설치   3. 제거   0. 닫기");
         Console.Write("번호를 입력하세요: ");
         switch ((Console.ReadLine() ?? "").Trim())
         {
             case "1": return "--plan";
-            case "2": return "--install";
-            case "3": return "--remove";
+            case "2": return RecoveryOnly ? "--remove" : "--install";
+            case "3": return RecoveryOnly ? "--quit" : "--remove";
             default: return "--quit";
         }
     }

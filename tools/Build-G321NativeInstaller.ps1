@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$AppZip,
     [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$AppZipSha256,
     [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{40}(-local)?$')][string]$InstallerSource,
-    [Parameter(Mandatory)][string]$Output
+    [Parameter(Mandatory)][string]$Output,
+    [switch]$Preview4Recovery
 )
 # Developer build tool only. The generated setup EXE never invokes PowerShell.
 $ErrorActionPreference='Stop'
@@ -11,6 +12,10 @@ Set-StrictMode -Version Latest
 $source=Join-Path (Split-Path $PSScriptRoot -Parent) 'package/native'
 $compiler=Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if(!(Test-Path -LiteralPath $compiler -PathType Leaf)){throw 'The Windows x64 .NET Framework compiler is not available.'}
+if($Preview4Recovery -and ($InstallerSource -ne 'd5c704fd5e7e765f9b8b83ff61b6470b283c671b' -or
+   $AppZipSha256 -ne 'a1c9dc0b42554be7d787aae5c91a4740693a9598e81fc02bf6db3665a05684f1')){
+    throw 'Preview.4 recovery must use the exact released application payload and source reference.'
+}
 $inputZip=(Resolve-Path -LiteralPath $AppZip).ProviderPath
 if((Get-FileHash -LiteralPath $inputZip -Algorithm SHA256).Hash -ne $AppZipSha256){throw 'Verified application ZIP SHA-256 differs.'}
 $fullOutput=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
@@ -55,7 +60,20 @@ try{
     }finally{$outputZip.Dispose()}
     $stageExe=Join-Path $stage 'G321-Control-Setup.exe'
     $sources=@('Program.cs','DirectRegistry.cs','DirectFiles.cs') | ForEach-Object {Join-Path $source $_}
-    & $compiler /nologo /target:exe /langversion:5 /platform:x64 /optimize+ /warn:4 /warnaserror+ /codepage:65001 /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll "/win32manifest:$(Join-Path $source 'Setup.manifest')" "/resource:$payload,G321.Setup.Payload.zip" "/out:$stageExe" @sources
+    $define=@()
+    if($Preview4Recovery){
+        $repoRoot=Split-Path $PSScriptRoot -Parent
+        $tag=git -C $repoRoot rev-parse --verify refs/tags/v0.1.0-preview.4
+        if($LASTEXITCODE -ne 0 -or $tag -ne $InstallerSource){throw 'The exact preview.4 source tag is required.'}
+        $archive=Join-Path $stage 'preview4-source.zip'
+        git -C $repoRoot archive --format=zip --output=$archive $tag package/native/DirectRegistry.cs
+        if($LASTEXITCODE -ne 0){throw 'Extracting preview.4 registry source failed.'}
+        $oldSource=Join-Path $stage 'preview4-source'
+        [IO.Compression.ZipFile]::ExtractToDirectory($archive,$oldSource)
+        $sources[1]=Join-Path $oldSource 'package/native/DirectRegistry.cs'
+        $define=@('/define:PREVIEW4_RECOVERY')
+    }
+    & $compiler @define /nologo /target:exe /langversion:5 /platform:x64 /optimize+ /warn:4 /warnaserror+ /codepage:65001 /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll "/win32manifest:$(Join-Path $source 'Setup.manifest')" "/resource:$payload,G321.Setup.Payload.zip" "/out:$stageExe" @sources
     if($LASTEXITCODE -ne 0){throw 'Installer compilation failed.'}
     & $stageExe --verify
     if($LASTEXITCODE -ne 0){throw 'Built installer verification failed.'}

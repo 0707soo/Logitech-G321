@@ -36,7 +36,7 @@ internal static partial class Setup
         private const int RecordLimit = 8192;
 
         private readonly Dictionary<string, byte[]> files;
-        private readonly string root, backups, app, direct, dll, pending, active;
+        private readonly string root, legacy, state, backups, app, direct, dll, pending, active;
         private readonly string manifest;
 
         internal DirectFiles(Dictionary<string, byte[]> payload)
@@ -51,23 +51,61 @@ internal static partial class Setup
                 throw new IOException("Program Files 경로를 확인할 수 없습니다.");
             VerifyPath(programFiles, true, false);
             root = Path.Combine(programFiles, "G321 Control");
-            backups = Path.Combine(root, "Backups");
+            legacy = Path.Combine(root, "Backups");
+            state = Path.Combine(root, "NativeState-v2");
+            backups = JournalFolder();
             app = Path.Combine(root, "App");
             direct = Path.Combine(root, "Direct");
             dll = Path.Combine(direct, DllName);
             pending = Path.Combine(backups, "Direct-native.pending");
             active = Path.Combine(backups, "Direct-native.active");
-            if (Exists(root))
-            {
-                VerifyPath(root, true, false);
-                if (Exists(backups))
-                {
-                    VerifyPath(backups, true, true);
-                    if (Exists(Path.Combine(backups, "Direct-active.json")))
-                        throw new IOException("이전 직접 등록 기록이 남아 있습니다. 해당 버전의 설치 파일로 제거하세요.");
-                }
-            }
             CheckClosed();
+        }
+
+        private static bool HasRecord(string folder)
+        {
+            return Exists(Path.Combine(folder, "Direct-native.active"))
+                || Exists(Path.Combine(folder, "Direct-native.pending"));
+        }
+
+        // A user may have recreated the old folder. Never look below a link,
+        // untrusted owner or writable directory, even to check for an archive.
+        // Neither a clean install nor receipt-based recovery trusts its contents.
+        private bool TrustedLegacyFolder()
+        {
+            try
+            {
+                if (!Exists(legacy)) return false;
+                FileAttributes flags = File.GetAttributes(legacy);
+                if ((flags & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
+                    return false;
+                VerifyPath(legacy, true, false, true);
+                return true;
+            }
+            catch (UnauthorizedAccessException) { return false; }
+            catch (System.Security.SecurityException) { return false; }
+        }
+
+        // Older installers shared Backups. It may grant read/list access.
+        // Never change its ACL, migrate records, or put new installs there.
+        private string JournalFolder()
+        {
+            if (!Exists(root)) return state;
+            VerifyPath(root, true, false);
+            bool recovering = false;
+            if (TrustedLegacyFolder())
+            {
+                if (Exists(Path.Combine(legacy, "Direct-active.json")))
+                    throw new IOException("이전 직접 등록 기록이 남아 있습니다. 해당 버전의 설치 파일로 제거하세요.");
+                recovering = HasRecord(legacy);
+            }
+            if (Exists(state))
+            {
+                VerifyPath(state, true, true);
+                if (recovering && HasRecord(state))
+                    throw new InvalidDataException("두 폴더에 설치 기록이 남아 있어 작업을 중단했습니다.");
+            }
+            return recovering ? legacy : state;
         }
 
         private static void CheckClosed()
@@ -94,7 +132,7 @@ internal static partial class Setup
             return sid != null && (sid.Value == Admin || sid.Value == SystemSid || sid.Value == Installer);
         }
 
-        private static bool ProtectedAcl(RawSecurityDescriptor descriptor, bool restricted)
+        private static bool ProtectedAcl(RawSecurityDescriptor descriptor, bool restricted, bool legacyContainer = false)
         {
             if (!Trusted(descriptor.Owner) || descriptor.DiscretionaryAcl == null) return false;
             foreach (GenericAce entry in descriptor.DiscretionaryAcl)
@@ -104,13 +142,17 @@ internal static partial class Setup
                 if (entry.AceType != AceType.AccessAllowed || grant == null) return false;
                 // Generic all/write; delete, change ACL/owner; file data, append,
                 // extended attributes, attributes and delete-child access.
-                if (!Trusted(grant.SecurityIdentifier) && (restricted || (grant.AccessMask & 0x500D0156) != 0))
-                    return false;
+                if (Trusted(grant.SecurityIdentifier)) continue;
+                if (restricted || (grant.AccessMask & 0x500D0156) != 0) return false;
+                // Only read/list, traverse, read permissions and synchronize.
+                // No unrecognized rights on the shared legacy container.
+                const int ReadExecute = unchecked((int)0xA01200A9);
+                if (legacyContainer && (grant.AccessMask & ~ReadExecute) != 0) return false;
             }
             return true;
         }
 
-        private static void VerifyPath(string path, bool directory, bool restricted)
+        private static void VerifyPath(string path, bool directory, bool restricted, bool legacyContainer = false)
         {
             FileAttributes flags = File.GetAttributes(path);
             if ((flags & FileAttributes.ReparsePoint) != 0 || ((flags & FileAttributes.Directory) != 0) != directory)
@@ -120,7 +162,7 @@ internal static partial class Setup
                 ? (FileSystemSecurity)Directory.GetAccessControl(path, sections)
                 : File.GetAccessControl(path, sections);
             var descriptor = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
-            if (!ProtectedAcl(descriptor, restricted))
+            if (!ProtectedAcl(descriptor, restricted, legacyContainer))
                 throw new UnauthorizedAccessException("설치 경로의 소유자 또는 권한을 확인하세요: " + path);
         }
 
@@ -338,19 +380,24 @@ internal static partial class Setup
             Directory.Delete(stage, false);
         }
 
-        private void PublishJournal(Record record)
+        private void PublishJournal(Record record, bool recovering = false)
         {
             string archive = Archive(record);
-            string temp = archive + ".tmp";
-            WriteNew(archive, record.Bytes, true, false);
+            string temp = archive + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            // An interrupted recovery may already have written its immutable archive.
+            if (recovering && Exists(archive)) CheckContent(archive, record.Bytes, true);
+            else WriteNew(archive, record.Bytes, true, false);
             WriteNew(temp, record.Bytes, true, false);
-            File.Move(temp, pending);
+            // A reconstructed record must go straight to active. A crash before
+            // Unregister must never leave a file-only cleanup instruction.
+            File.Move(temp, recovering ? active : pending);
         }
 
         private Record Current(out bool registered)
         {
-            VerifyPath(root, true, false);
-            VerifyPath(backups, true, true);
+            if (JournalFolder() != backups)
+                throw new InvalidDataException("설치 기록의 위치가 변경되어 작업을 중단했습니다.");
+            // Even for an old installation, both files must still be private.
             registered = Exists(active);
             if (registered == Exists(pending))
                 throw new InvalidDataException("설치 기록이 없거나 여러 개입니다. 설치했던 버전의 EXE를 사용하세요.");
@@ -361,12 +408,15 @@ internal static partial class Setup
 
         internal void Deploy()
         {
-            if (Exists(app) || Exists(direct) || Exists(active) || Exists(pending))
+            if (RecoveryOnly) throw new InvalidOperationException("이 복구 도구는 설치할 수 없습니다.");
+            if (backups != state || Exists(app) || Exists(direct) || Exists(active) || Exists(pending))
                 throw new IOException("기존 설치가 남아 있습니다. 해당 버전의 설치 파일로 먼저 제거하세요.");
             Target device = FindTarget();
             CheckNew(device, dll);
             if (!Exists(root)) CreateFolder(root, false, true);
-            if (!Exists(backups)) CreateFolder(backups, true, false);
+            if (JournalFolder() != state || HasRecord(state))
+                throw new IOException("설치 기록이 변경되어 설치를 중단했습니다.");
+            if (!Exists(state)) CreateFolder(state, true, false);
             var record = new Record(Guid.NewGuid().ToString("N"), device, manifest);
             // Staging is private. No installed path or registration is touched
             // until the complete trees and durable archive have been checked.
@@ -403,9 +453,48 @@ internal static partial class Setup
             }
         }
 
+        private static Record Reconstruct(byte[] appMarker, byte[] dllMarker, Target device, string inventory)
+        {
+            string[] parts = Encoding.ASCII.GetString(appMarker).Split(':');
+            if (parts.Length != 3 || parts[0] != PackageId || parts[2].Length != 64
+                || PayloadHash(appMarker) != PayloadHash(dllMarker))
+                throw new InvalidDataException("앱과 EQ 모듈의 설치 소유 기록이 일치하지 않습니다.");
+            // The receipt only provides a nonce, never a device, path or file list.
+            // Rebuild every other byte from the original EXE and the live receiver.
+            var expected = new Record(parts[1], device, inventory);
+            if (PayloadHash(expected.Marker) != PayloadHash(appMarker))
+                throw new InvalidDataException("설치 당시의 G321 수신기와 preview.4 설치 파일이 일치하지 않습니다.");
+            return expected;
+        }
+
+        private string RecoverMissingJournal()
+        {
+            if (!RecoveryOnly || backups != state || JournalFolder() != state || HasRecord(state))
+                throw new InvalidOperationException("기존 설치 기록을 덮어쓸 수 없습니다.");
+            if (!Exists(app) || !Exists(direct))
+                throw new InvalidDataException("복구할 preview.4 앱과 EQ 모듈이 모두 있어야 합니다.");
+            VerifyPath(app, true, false);
+            VerifyPath(direct, true, false);
+            byte[] appMarker = ReadBounded(Path.Combine(app, Receipt), 256, false);
+            byte[] dllMarker = ReadBounded(Path.Combine(direct, Receipt), 256, false);
+            Record record = Reconstruct(appMarker, dllMarker, FindTarget(), manifest);
+            VerifyTree(record, app, false, true);
+            VerifyTree(record, direct, true, true);
+            string old = Path.Combine(legacy, Path.GetFileName(Archive(record)));
+            if (TrustedLegacyFolder() && Exists(old)) CheckContent(old, record.Bytes, true);
+            CheckClosed();
+            if (JournalFolder() != state || HasRecord(state) || Exists(Stage(record, true)) || Exists(Stage(record, false)))
+                throw new InvalidDataException("다른 설치 작업 또는 임시 파일이 남아 있습니다.");
+            if (!Exists(state)) CreateFolder(state, true, false);
+            PublishJournal(record, true);
+            return record.Id;
+        }
+
         internal void Restore()
         {
-            RestoreRecord(null);
+            string recovered = RecoveryOnly && backups == state && !HasRecord(state)
+                ? RecoverMissingJournal() : null;
+            RestoreRecord(recovered);
         }
 
         private void RestoreRecord(string transaction)
@@ -454,6 +543,14 @@ internal static partial class Setup
             Record read = Record.Parse(original.Bytes, inventory);
             if (read.Id != original.Id || PayloadHash(read.Marker) != PayloadHash(original.Marker)
                 || read.Bytes.Length > RecordLimit) throw new InvalidOperationException("Journal round-trip failed.");
+            Reconstruct(original.Marker, read.Marker, device, inventory);
+            var wrongDevice = new Target(device.Endpoint, device.Parent + "2");
+            Reject(delegate { Reconstruct(original.Marker, read.Marker, wrongDevice, inventory); });
+            Reject(delegate { Reconstruct(original.Marker, read.Marker, device, inventory + "other"); });
+            byte[] badMarker = (byte[])read.Marker.Clone();
+            badMarker[badMarker.Length - 1] ^= 1;
+            Reject(delegate { Reconstruct(original.Marker, badMarker, device, inventory); });
+            Reject(delegate { Reconstruct(badMarker, badMarker, device, inventory); });
             sample.Add("../other", new byte[] { 1 });
             Reject(delegate { Manifest(sample); });
             sample.Remove("../other");
@@ -469,8 +566,13 @@ internal static partial class Setup
             var adminOnly = new RawSecurityDescriptor(Descriptor(false, true, false));
             var writable = new RawSecurityDescriptor("O:BAG:BAD:P(A;;FA;;;BU)");
             var foreign = new RawSecurityDescriptor("O:BUG:BAD:P(A;;FA;;;BA)");
+            var inheritedRead = new RawSecurityDescriptor("O:BAG:BAD:(A;ID;0x1200A9;;;BU)(A;;FA;;;BA)");
+            var deleteChild = new RawSecurityDescriptor("O:BAG:BAD:(A;ID;0x40;;;BU)(A;;FA;;;BA)");
             if (!ProtectedAcl(normal, false) || ProtectedAcl(normal, true) || !ProtectedAcl(adminOnly, true)
-                || ProtectedAcl(writable, false) || ProtectedAcl(foreign, false))
+                || !ProtectedAcl(inheritedRead, false, true) || ProtectedAcl(inheritedRead, true)
+                || ProtectedAcl(writable, false) || ProtectedAcl(foreign, false)
+                || ProtectedAcl(writable, false, true) || ProtectedAcl(foreign, false, true)
+                || ProtectedAcl(deleteChild, false, true))
                 throw new InvalidOperationException("Deployment permissions fixture failed.");
         }
     }
