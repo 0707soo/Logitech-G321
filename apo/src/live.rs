@@ -30,6 +30,13 @@ pub(super) fn idle() -> bool {
     readers.is_empty()
 }
 
+#[cfg(feature = "direct-registration")]
+#[path = "direct.rs"]
+mod direct;
+#[cfg(feature = "direct-registration")]
+use direct::Source;
+
+#[cfg(not(feature = "direct-registration"))]
 #[derive(Clone)]
 enum Source {
     Device(AgileReference<IMMDevice>),
@@ -37,6 +44,7 @@ enum Source {
     // Never use that store's identity to reopen an actual system endpoint.
     Store(AgileReference<IPropertyStore>),
 }
+#[cfg(not(feature = "direct-registration"))]
 impl Source {
     fn read(&self, expected: &Identity) -> Observation {
         let result = (|| -> Result<Observation> {
@@ -96,6 +104,7 @@ enum Observation {
     Gone,
 }
 impl Observation {
+    #[cfg(not(feature = "direct-registration"))]
     fn read(store: &IPropertyStore) -> Self {
         saved_json(store)
             .map(Self::Stored)
@@ -104,7 +113,7 @@ impl Observation {
     fn build(&self, format: Format) -> Result<Processor> {
         let data = match self {
             // The standalone effect has no implicit EQ. Reuse the existing
-            // no-band, zero-preamp passthrough if PID 3 has never been written.
+            // no-band, zero-preamp passthrough if no profile has been written.
             #[cfg(feature = "direct-registration")]
             Self::Stored(None) => Err(()),
             Self::Stored(value) => Ok(value.as_deref()),
@@ -137,7 +146,7 @@ pub(super) struct Binding {
 impl Binding {
     pub(super) fn capture(
         provided: Option<&IPropertyStore>,
-        legacy: Option<&IPropertyStore>,
+        _legacy: Option<&IPropertyStore>,
         collection: Option<&IMMDeviceCollection>,
         discovery: bool,
     ) -> Result<Self> {
@@ -160,6 +169,11 @@ impl Binding {
             {
                 return Err(E_ACCESSDENIED.into());
             }
+            #[cfg(feature = "direct-registration")]
+            let source = (!discovery
+                && unsafe { device.GetState() }.ok() == Some(DEVICE_STATE_ACTIVE))
+            .then_some(Source::Machine);
+            #[cfg(not(feature = "direct-registration"))]
             let source = if discovery {
                 None
             } else {
@@ -168,6 +182,9 @@ impl Binding {
             (store, source)
         } else {
             let store = provided.ok_or(E_POINTER)?.clone();
+            #[cfg(feature = "direct-registration")]
+            let source = (!discovery).then_some(Source::Machine);
+            #[cfg(not(feature = "direct-registration"))]
             let source = if discovery {
                 None
             } else {
@@ -178,9 +195,15 @@ impl Binding {
         let identity = identity(&store)?;
         Ok(Self {
             source,
+            #[cfg(feature = "direct-registration")]
+            initial: Observation::Stored(None),
+            #[cfg(not(feature = "direct-registration"))]
             initial: Observation::read(&store),
             identity,
-            legacy_bypass: legacy_bypass(legacy),
+            #[cfg(feature = "direct-registration")]
+            legacy_bypass: false,
+            #[cfg(not(feature = "direct-registration"))]
+            legacy_bypass: legacy_bypass(_legacy),
         })
     }
 
@@ -235,6 +258,7 @@ fn start(
     let task = thread::Builder::new()
         .name("G321 EQ".into())
         .spawn(move || {
+            #[cfg(not(feature = "direct-registration"))]
             if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
                 return;
             }
@@ -268,8 +292,11 @@ fn start(
                     previous = current;
                 }
             }
-            drop(source);
-            unsafe { CoUninitialize() };
+            #[cfg(not(feature = "direct-registration"))]
+            {
+                drop(source);
+                unsafe { CoUninitialize() };
+            }
         })
         .ok()?;
     let thread = task.thread().clone();
@@ -281,8 +308,10 @@ fn start(
 mod tests {
     use super::*;
     use std::time::Instant;
+    #[cfg(not(feature = "direct-registration"))]
     use windows::Win32::UI::Shell::PropertiesSystem::PSCreateMemoryPropertyStore;
 
+    #[cfg(not(feature = "direct-registration"))]
     fn put(store: &IPropertyStore, key: PROPERTYKEY, text: &str) {
         let mut owned: Vec<_> = text.encode_utf16().chain(Some(0)).collect();
         // SetValue copies the string. This temporary variant only borrows
@@ -331,6 +360,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "direct-registration"))]
     #[test]
     fn live_reload_uses_only_the_supplied_memory_store() {
         unsafe {
@@ -369,6 +399,18 @@ mod tests {
         );
         let binding = Binding::capture(Some(&store), None, None, false).unwrap();
         assert!(matches!(&binding.source, Some(Source::Store(_))));
+        check_live_updates(
+            binding,
+            |json| put(&store, eq, json),
+            || put(&store, USB_PARENT, r"{1}.USB\VID_046D&PID_0B39&MI_00\other"),
+        );
+    }
+
+    pub(super) fn check_live_updates(
+        binding: Binding,
+        change: impl Fn(&str),
+        retarget: impl FnOnce(),
+    ) {
         let mut stream = binding.prepare(48000, 2, 128).unwrap();
         let mut wait_for = |db: f32| {
             let target = 0.25 * 10f32.powf(db / 20.);
@@ -390,21 +432,13 @@ mod tests {
             }
         };
         wait_for(-6.);
-        put(
-            &store,
-            eq,
-            r#"{"version":1,"bands":[],"preamp":{"Manual":-12},"bypass":false}"#,
-        );
+        change(r#"{"version":1,"bands":[],"preamp":{"Manual":-12},"bypass":false}"#);
         wait_for(-12.);
-        put(&store, eq, "{");
+        change("{");
         wait_for(0.);
-        put(
-            &store,
-            eq,
-            r#"{"version":1,"bands":[],"preamp":{"Manual":-9},"bypass":false}"#,
-        );
+        change(r#"{"version":1,"bands":[],"preamp":{"Manual":-9},"bypass":false}"#);
         wait_for(-9.);
-        put(&store, USB_PARENT, r"{1}.USB\VID_046D&PID_0B39&MI_00\other");
+        retarget();
         wait_for(0.);
         drop(stream);
         let start = Instant::now();

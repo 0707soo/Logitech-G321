@@ -57,10 +57,13 @@ GUI 시험은 별도 설정 폴더를 사용합니다. 모의 설치·복구 시
 
 ```powershell
 cargo build --workspace --release --locked --target x86_64-pc-windows-msvc --target-dir target/direct --features g321-apo/direct-registration
-python tools/Build-G321Direct.py --binaries target/direct/x86_64-pc-windows-msvc/release --notices $notices --output G321-Control-direct-test-win-x64.zip --source "$(git rev-parse HEAD)"
+$source = git rev-parse HEAD
+$payload = "target/G321-Control-native-payload-x64.zip"
+python tools/Build-G321Direct.py --binaries target/direct/x86_64-pc-windows-msvc/release --notices $notices --output $payload --source $source
+.\tools\Build-G321NativeInstaller.ps1 -AppZip $payload -AppZipSha256 (Get-FileHash $payload).Hash -InstallerSource $source -Output target/G321-Control-Setup-test-win-x64.exe
 ```
 
-작업 트리의 변경을 포함한 시험 빌드에는 커밋 해시 뒤에 `-local`을 붙입니다. 이 명령은 ZIP만 만들며 설치하거나 배포하지 않습니다.
+작업 트리의 변경을 포함한 시험 빌드에는 커밋 해시 뒤에 `-local`을 붙입니다. 개발용 ZIP과 단일 설치 EXE를 만들며, 설치하거나 배포하지 않습니다.
 
 ## 참고 자료
 

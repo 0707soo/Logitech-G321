@@ -2,7 +2,9 @@
 #![allow(non_snake_case)]
 mod live;
 use g321_peq::{LiveProcessor, Processor, Updates};
-use g321_settings::{SETTINGS_PID, Settings};
+#[cfg(not(feature = "direct-registration"))]
+use g321_settings::SETTINGS_PID;
+use g321_settings::Settings;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::{
@@ -13,6 +15,8 @@ use std::{
     slice,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+#[cfg(not(feature = "direct-registration"))]
+use windows::Win32::System::Variant::{VT_EMPTY, VT_LPWSTR, VT_UI4};
 use windows::{
     Win32::{
         Foundation::*,
@@ -20,7 +24,6 @@ use windows::{
         System::{
             Com::{StructuredStorage::*, *},
             Memory::*,
-            Variant::{VT_EMPTY, VT_LPWSTR, VT_UI4},
         },
         UI::Shell::PropertiesSystem::IPropertyStore,
     },
@@ -57,6 +60,7 @@ fn property(store: &IPropertyStore, key: &PROPERTYKEY) -> Result<String> {
 
 // Keep absence (VT_EMPTY) separate from malformed values and failed reads.
 // The endpoint writer stores PID 3 as VT_LPWSTR, never a converted variant.
+#[cfg(not(feature = "direct-registration"))]
 fn saved_json(store: &IPropertyStore) -> Result<Option<String>> {
     unsafe {
         let mut value = store.GetValue(&PROPERTYKEY {
@@ -79,6 +83,7 @@ fn saved_json(store: &IPropertyStore) -> Result<Option<String>> {
     }
 }
 
+#[cfg(not(feature = "direct-registration"))]
 fn legacy_bypass(store: Option<&IPropertyStore>) -> bool {
     let Some(store) = store else { return false };
     unsafe {

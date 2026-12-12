@@ -19,6 +19,9 @@ internal static partial class Setup
     private const string DirectClass = "{D22C0B6A-CBAA-4E95-AB97-1132A464B491}";
     private const string ComponentClass = "{397317F1-6AF3-4D20-86E7-D52903C60B1A}";
     private const string OwnerName = "G321DirectEndpoint";
+    private const string ProtocolName = "G321DirectSettingsVersion";
+    private const string SettingsName = "G321DirectSettings";
+    private const int MaxSettingsBytes = 16384; // UTF-16LE, including the final NUL.
     private const string Effects = "{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},";
     private const string Modes = "{D3993A3F-99C2-4402-B5EC-A92A0367664B},";
     private const string DefaultMode = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}";
@@ -137,6 +140,22 @@ internal static partial class Setup
         [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern int RegDeleteKeyExW(IntPtr root, string path, int view, int reserved);
 
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern int RegQueryValueExW(SafeRegistryHandle key, string name, IntPtr reserved,
+            out uint type, [Out] byte[] data, ref uint size);
+
+        internal static bool ValidSettings(RegistryKey key)
+        {
+            // RegistryKey.GetValue can allocate the entire value and silently repair
+            // missing terminators. Check the exact wire format in one bounded read.
+            byte[] data = new byte[MaxSettingsBytes];
+            uint size = (uint)data.Length, type;
+            int result = RegQueryValueExW(key.Handle, SettingsName, IntPtr.Zero, out type, data, ref size);
+            if (result == 234) return false; // ERROR_MORE_DATA
+            if (result != 0) throw new Win32Exception(result);
+            return ValidSettingsFrame(type, data, size);
+        }
+
         internal static RegistryKey Open(string path, int access = Query | Enumerate, bool required = false)
         {
             if (!Environment.Is64BitProcess) throw new PlatformNotSupportedException("x64 설치 프로그램이 필요합니다.");
@@ -173,11 +192,12 @@ internal static partial class Setup
             using (RegistryKey key = Open(section.Path))
             {
                 if (key == null) return;
-                var values = RegistryValues(key);
+                var values = RegistryValues(key, section);
                 ValidateSection(section, values, key.GetSubKeyNames(), false);
-                bool owner = section.Path == ClassRoot + DirectClass;
-                if (section.Shared || key.SubKeyCount != 0 ||
-                    (owner ? values.Count != 1 || !values.ContainsKey(OwnerName) : values.Count != 0))
+                // The endpoint and version stay together until the class is gone.
+                // An interrupted install may have written only the endpoint.
+                int retained = section.IsOwner ? (values.ContainsKey(ProtocolName) ? 2 : 1) : 0;
+                if (section.Shared || key.SubKeyCount != 0 || values.Count != retained)
                     throw new InvalidOperationException("다른 등록 항목이 있어 키를 삭제하지 않았습니다.");
                 int result = RegDeleteKeyExW(LocalMachine, section.Path, View64, 0);
                 if (result != 0) throw new Win32Exception(result);
@@ -245,6 +265,7 @@ internal static partial class Setup
         internal readonly string Path;
         internal readonly RegEntry[] Entries;
         internal readonly bool Shared;
+        internal bool IsOwner { get { return Path == ClassRoot + DirectClass; } }
         internal RegSection(string path, params RegEntry[] entries)
         {
             Path = path;
@@ -258,7 +279,7 @@ internal static partial class Setup
         // Ownership is recorded first, EFX binding last. Removal walks both lists backwards.
         return new[] {
             new RegSection(ClassRoot + DirectClass, new RegEntry(OwnerName, target.Endpoint),
-                new RegEntry("", "G321 Control PEQ")),
+                new RegEntry(ProtocolName, 1), new RegEntry("", "G321 Control PEQ")),
             new RegSection(ClassRoot + DirectClass + @"\InprocServer32", new RegEntry("", dll),
                 new RegEntry("ThreadingModel", "Both")),
             new RegSection(EngineRoot + DirectClass,
@@ -282,11 +303,32 @@ internal static partial class Setup
         return Registration(target, dll);
     }
 
-    private static Dictionary<string, object> RegistryValues(RegistryKey key)
+    private static bool ValidSettingsFrame(uint type, byte[] bytes, uint size)
+    {
+        if (type != (uint)RegistryValueKind.String || size < 2 || size > MaxSettingsBytes ||
+            size > bytes.Length || (size & 1) != 0 || bytes[size - 2] != 0 || bytes[size - 1] != 0)
+            return false;
+        try
+        {
+            string data = new UnicodeEncoding(false, false, true).GetString(bytes, 0, (int)size - 2);
+            return data.IndexOf('\0') < 0;
+        }
+        catch (DecoderFallbackException) { return false; }
+    }
+
+    private static Dictionary<string, object> RegistryValues(RegistryKey key, RegSection section = null,
+        bool inspectSettings = false)
     {
         var values = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         foreach (string name in key.GetValueNames())
         {
+            if (section != null && section.IsOwner && String.Equals(name, SettingsName, IgnoreCase))
+            {
+                // Optional GUI-owned data is not a static registration entry. During
+                // removal retain only its presence, never decode a damaged payload.
+                values.Add(name, inspectSettings && MachineKeys.ValidSettings(key));
+                continue;
+            }
             RegistryValueKind kind = key.GetValueKind(name);
             // Keep unknown types distinguishable from absence, including REG_EXPAND_SZ.
             object value = null;
@@ -374,8 +416,21 @@ internal static partial class Setup
             foreach (string child in children)
                 if (section.Path != ClassRoot + DirectClass || !String.Equals(child, "InprocServer32", IgnoreCase))
                     throw new InvalidOperationException("소유하지 않은 등록 키가 있습니다.");
+            if (section.IsOwner)
+            {
+                if (!values.ContainsKey(OwnerName))
+                    throw new InvalidOperationException("G321 직접 등록 표식을 확인할 수 없습니다.");
+                // Only the marker can predate protocol opt-in. In particular do
+                // not adopt a legacy Direct registration lacking the version.
+                if (!values.ContainsKey(ProtocolName) && (values.Count != 1 || children.Length != 0))
+                    throw new InvalidOperationException("이전 설치에 사용한 설치 프로그램으로 먼저 제거하세요.");
+                object valid;
+                if (complete && values.TryGetValue(SettingsName, out valid) && !Object.Equals(valid, true))
+                    throw new InvalidOperationException("직접 등록한 EQ 설정의 저장 형식이 올바르지 않습니다.");
+            }
             foreach (string name in values.Keys)
-                if (!Array.Exists(section.Entries, e => String.Equals(e.Name, name, IgnoreCase)))
+                if (!(section.IsOwner && String.Equals(name, SettingsName, IgnoreCase)) &&
+                    !Array.Exists(section.Entries, e => String.Equals(e.Name, name, IgnoreCase)))
                     throw new InvalidOperationException("소유하지 않은 등록 항목이 있습니다.");
         }
         foreach (RegEntry entry in section.Entries)
@@ -389,7 +444,7 @@ internal static partial class Setup
 
     private static void CheckOwned(Target target, RegSection[] sections, bool complete)
     {
-        bool marker = false, hasRegistration = false;
+        bool versionedOwner = false, hasDependent = false;
         foreach (RegSection section in sections)
         using (RegistryKey key = MachineKeys.Open(section.Path))
         {
@@ -398,7 +453,7 @@ internal static partial class Setup
                 if (complete) throw new InvalidOperationException("EQ 등록 키가 없습니다: " + section.Path);
                 continue;
             }
-            var values = RegistryValues(key);
+            var values = RegistryValues(key, section, complete);
             ValidateSection(section, values, section.Shared ? new string[0] : key.GetSubKeyNames(), complete);
             if (complete && section.Shared)
             {
@@ -406,11 +461,11 @@ internal static partial class Setup
                 values.Remove(Effects + "7");
                 CheckExistingEffects(values);
             }
-            if (section.Path == ClassRoot + DirectClass) marker = values.ContainsKey(OwnerName);
-            if (!section.Shared || values.ContainsKey(Effects + "7") || values.ContainsKey(Modes + "7"))
-                hasRegistration = true;
+            if (section.IsOwner) versionedOwner = values.ContainsKey(ProtocolName);
+            else if (!section.Shared || values.ContainsKey(Effects + "7") || values.ContainsKey(Modes + "7"))
+                hasDependent = true;
         }
-        if (hasRegistration && !marker)
+        if (hasDependent && !versionedOwner)
             throw new InvalidOperationException("G321 직접 등록 표식을 찾을 수 없어 자동 제거를 중단했습니다.");
         CheckSharedBindings(target);
     }
@@ -448,7 +503,7 @@ internal static partial class Setup
                 if (section.Shared) CheckExistingEffects(RegistryValues(key));
                 foreach (RegEntry entry in section.Entries)
                 {
-                    var current = RegistryValues(key);
+                    var current = RegistryValues(key, section);
                     if (current.ContainsKey(entry.Name))
                         throw new InvalidOperationException("다른 등록이 감지되어 작업을 중단했습니다.");
                     if (section.Shared && entry.Name == Effects + "7")
@@ -479,7 +534,7 @@ internal static partial class Setup
             using (RegistryKey key = MachineKeys.Open(section.Path))
             {
                 if (key == null) continue;
-                var values = RegistryValues(key);
+                var values = RegistryValues(key, section);
                 if (section.Shared && !values.ContainsKey(Effects + "7") && !values.ContainsKey(Modes + "7")) continue;
             }
             if (section.Shared) RequireUsbParent(target, true);
@@ -491,9 +546,16 @@ internal static partial class Setup
                 {
                     RegEntry entry = section.Entries[j];
                     if (entry.Name == OwnerName) continue;
-                    var values = RegistryValues(key);
+                    var values = RegistryValues(key, section);
                     ValidateSection(section, values, section.Shared ? new string[0] : key.GetSubKeyNames(), false);
-                    if (values.ContainsKey(entry.Name)) key.DeleteValue(entry.Name, true);
+                    if (entry.Name == ProtocolName)
+                    {
+                        // The exact reserved name belongs to this endpoint/version
+                        // even if the JSON, type or length is corrupt. Leave both
+                        // static markers intact for safe retries until DeleteSection.
+                        if (values.ContainsKey(SettingsName)) key.DeleteValue(SettingsName, true);
+                    }
+                    else if (values.ContainsKey(entry.Name)) key.DeleteValue(entry.Name, true);
                 }
                 key.Flush();
             }
@@ -543,8 +605,46 @@ internal static partial class Setup
         RegSection[] sections = Registration(target, @"C:\Fixture\g321_apo.dll");
         if (sections.Length != 4 || !sections[3].Shared || sections[3].Entries.Length != 2 ||
             sections[3].Entries[0].Kind != RegistryValueKind.MultiString ||
-            sections[3].Entries[1].Name != Effects + "7" || sections[0].Entries[0].Name != OwnerName)
+            sections[3].Entries[1].Name != Effects + "7" || sections[0].Entries[0].Name != OwnerName ||
+            sections[0].Entries.Length != 3 || sections[0].Entries[1].Name != ProtocolName ||
+            sections[0].Entries[1].Kind != RegistryValueKind.DWord || !sections[0].Entries[1].Matches(1))
             throw new InvalidOperationException("Registration order changed.");
+
+        byte[] limit = Encoding.Unicode.GetBytes(new string('a', 8191) + "\0");
+        if (!ValidSettingsFrame(1, limit, 16384) || ValidSettingsFrame(1, limit, 16386) ||
+            ValidSettingsFrame(1, limit, 16382) || ValidSettingsFrame(1, limit, 16383) ||
+            ValidSettingsFrame(2, limit, 16384) || ValidSettingsFrame(1, new byte[4], 4) ||
+            ValidSettingsFrame(1, new byte[] { 0, 0xd8, 0, 0 }, 4))
+            throw new InvalidOperationException("Invalid direct settings wire format check.");
+
+        var owner = sections[0];
+        var empty = new string[0];
+        values.Clear();
+        foreach (RegEntry entry in owner.Entries) values.Add(entry.Name, entry.Data);
+        values[SettingsName] = true; // a verified frame
+        ValidateSection(owner, values, empty, true);
+        values[SettingsName] = false;
+        RegistryReject(() => ValidateSection(owner, values, empty, true));
+        ValidateSection(owner, values, empty, false); // a corrupt reserved value is removable
+        values[ProtocolName] = "1";
+        RegistryReject(() => ValidateSection(owner, values, empty, false));
+        values[ProtocolName] = 2;
+        RegistryReject(() => ValidateSection(owner, values, empty, false));
+        values.Remove(ProtocolName);
+        RegistryReject(() => ValidateSection(owner, values, empty, false));
+        values.Remove(SettingsName);
+        RegistryReject(() => ValidateSection(owner, values, empty, false)); // pre-version install
+        values.Remove("");
+        ValidateSection(owner, values, empty, false); // marker-only interrupted install
+        RegistryReject(() => ValidateSection(owner, values, new[] { "InprocServer32" }, false));
+        values[SettingsName] = true;
+        RegistryReject(() => ValidateSection(owner, values, empty, false));
+        values[ProtocolName] = 1;
+        values.Remove(OwnerName);
+        RegistryReject(() => ValidateSection(owner, values, empty, false));
+        values.Clear();
+        values.Add(SettingsName, true);
+        RegistryReject(() => ValidateSection(sections[1], values, empty, false));
         foreach (RegSection section in sections)
         {
             values.Clear();

@@ -1,4 +1,4 @@
-"""Assemble a local x64 G321 direct-APO candidate; does not install or publish."""
+"""Assemble an x64 G321 payload for the EXE builder; not a standalone installer."""
 from __future__ import annotations
 
 import argparse
@@ -11,7 +11,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BINARIES = ("g321-control-gui.exe", "g321-control.exe", "g321_apo.dll")
 PRESETS = ("Default", "Presence + Treble", "Bass Boost", "Talking", "Gaming")
-SCRIPTS = ("Setup-G321Direct.cmd", "Setup-G321Direct.ps1", "AppDeployment.ps1")
 
 
 def read_file(path: Path) -> bytes:
@@ -84,7 +83,7 @@ def digest(data: bytes) -> str:
 def make_package(binaries: Path, notices: Path, output: Path, source: str) -> None:
     if not re.fullmatch(r"[0-9a-f]{40}(?:-local)?", source):
         raise ValueError("Use a Git commit hash, with -local only for an uncommitted test build.")
-    items = {name: read_file(ROOT / "package" / name) for name in SCRIPTS}
+    items: dict[str, bytes] = {}
     for name in BINARIES:
         data = read_file(binaries / name)
         if not is_pe_x64(data, name.endswith(".dll")):
@@ -95,10 +94,9 @@ def make_package(binaries: Path, notices: Path, output: Path, source: str) -> No
     items["THIRD-PARTY-NOTICES.txt"] = read_file(notices)
     for name in [*(f"{p}.json" for p in PRESETS), "SOURCES.md"]:
         items[f"preset/{name}"] = read_file(ROOT / "preset" / name)
-    items["README.md"] = read_file(ROOT / "package" / "DIRECT-DEPLOYMENT.md")
     items["BUILD-INFO.txt"] = (
         f"G321 Control direct APO\nSource: {source}\n"
-        "No bundled external driver or signed PnP package.\n"
+        "Intermediate payload for the EXE installer. No bundled external driver.\n"
     ).encode("ascii")
     items["SHA256SUMS.txt"] = "".join(
         f"{digest(data)}  {name}\n" for name, data in sorted(items.items())

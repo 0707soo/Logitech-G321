@@ -217,6 +217,152 @@ const COMPONENT_CLSID: &str = "{397317F1-6AF3-4D20-86E7-D52903C60B1A}";
 
 type Checked<T> = std::result::Result<T, String>;
 
+// Direct builds own this one versioned value. Never create an installation
+// key here, change its ACL, or fall back to the signed package's PID 3.
+const OWNER: &str = "G321DirectEndpoint";
+const DIRECT_VERSION: &str = "G321DirectSettingsVersion";
+const DIRECT_SETTINGS: &str = "G321DirectSettings";
+const DIRECT_BYTES: usize = 16384;
+const UPDATE_REQUIRED: &str =
+    "기존 G321 직접 등록 버전을 제거한 후 최신 설치 파일로 다시 설치하세요.";
+
+struct DirectKey(HKEY);
+
+impl Drop for DirectKey {
+    fn drop(&mut self) {
+        unsafe {
+            RegCloseKey(self.0);
+        }
+    }
+}
+
+impl DirectKey {
+    fn open(write: bool) -> std::result::Result<Self, u32> {
+        let path = super::wide(&format!(r"SOFTWARE\Classes\CLSID\{LEGACY_CLSID}"));
+        let access = KEY_WOW64_64KEY | KEY_QUERY_VALUE | if write { KEY_SET_VALUE } else { 0 };
+        let mut key = std::ptr::null_mut();
+        let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, access, &mut key) };
+        if rc == 0 { Ok(Self(key)) } else { Err(rc) }
+    }
+
+    // RegQueryValueExW preserves the exact type and original byte count, so
+    // an unterminated, truncated or expandable string cannot look like REG_SZ.
+    fn read_string(&self, name: &str) -> Checked<Option<String>> {
+        let mut buf = [0u16; DIRECT_BYTES / 2];
+        let mut size = DIRECT_BYTES as u32;
+        let mut kind = 0;
+        let rc = unsafe {
+            RegQueryValueExW(
+                self.0,
+                super::wide(name).as_ptr(),
+                std::ptr::null(),
+                &mut kind,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        match rc {
+            2 => Ok(None),
+            0 if kind == REG_SZ => {
+                let chars = buf
+                    .get(..size as usize / 2)
+                    .and_then(|v| v.strip_suffix(&[0]))
+                    .filter(|v| size.is_multiple_of(2) && !v.contains(&0))
+                    .ok_or("G321 EQ 문자열 형식이 잘못되었습니다.")?;
+                String::from_utf16(chars)
+                    .map(Some)
+                    .map_err(|_| "G321 EQ 문자열을 읽을 수 없습니다.".into())
+            }
+            0 => Err("G321 EQ 저장값의 형식이 잘못되었습니다.".into()),
+            _ => Err(format!("G321 EQ 저장값을 읽을 수 없습니다. ({rc})")),
+        }
+    }
+
+    fn current(&self, guid: &str) -> Checked<Option<String>> {
+        if !self
+            .read_string(OWNER)?
+            .is_some_and(|owner| owner.eq_ignore_ascii_case(guid))
+        {
+            return Err("등록된 G321 재생 장치가 변경되었습니다.".into());
+        }
+        let mut size = size_of::<u32>() as u32;
+        let mut version = 0u32;
+        let rc = unsafe {
+            RegGetValueW(
+                self.0,
+                std::ptr::null(),
+                super::wide(DIRECT_VERSION).as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&raw mut version).cast(),
+                &mut size,
+            )
+        };
+        if rc != 0 || size != 4 || version != 1 {
+            return Err(UPDATE_REQUIRED.into());
+        }
+        self.read_string(DIRECT_SETTINGS)
+    }
+
+    fn inspect(guid: &str, disabled: bool) -> Checked<(Option<String>, Access)> {
+        let key =
+            Self::open(false).map_err(|rc| format!("G321 EQ 저장소를 열 수 없습니다. ({rc})"))?;
+        let text = key.current(guid)?;
+        let access = if disabled {
+            Access::Disabled
+        } else if unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } == 0 {
+            Access::ReadOnly
+        } else {
+            match Self::open(true) {
+                Ok(_) => Access::Writable,
+                Err(5) => Access::ReadOnly,
+                Err(_) => Access::Unavailable,
+            }
+        };
+        Ok((text, access))
+    }
+
+    fn store(
+        &self,
+        expected: &Endpoint,
+        text: &str,
+        confirmed: bool,
+        check_session: impl FnOnce() -> Checked<()>,
+    ) -> Checked<()> {
+        if expected.effect != Some(Effect::Direct) || !expected.writable() {
+            return Err("직접 등록된 G321 출력이 아닙니다.".into());
+        }
+        let data = super::wide(text);
+        let size = std::mem::size_of_val(data.as_slice());
+        if size > DIRECT_BYTES || text.contains('\0') {
+            return Err("G321 EQ 설정의 크기 또는 형식이 잘못되었습니다.".into());
+        }
+        // Re-check the exact marker, opt-in version and original text on the
+        // same handle receiving the single write. A failed read is never None.
+        let guid = render_guid(expected.id())?;
+        let latest = self.current(guid)?;
+        expected.compare_snapshot(latest.as_deref(), confirmed)?;
+        check_session()?;
+        let rc = unsafe {
+            RegSetValueExW(
+                self.0,
+                super::wide(DIRECT_SETTINGS).as_ptr(),
+                0,
+                REG_SZ,
+                data.as_ptr().cast(),
+                size as u32,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("G321 EQ 설정 저장 실패 ({rc})"));
+        }
+        if self.current(guid)?.as_deref() != Some(text) {
+            return Err("G321 EQ 설정을 저장한 뒤 같은 값을 확인하지 못했습니다.".into());
+        }
+        Ok(())
+    }
+}
+
 // Bounded reads only; neither expand variables from an elevated user's
 // environment nor accept truncated strings with data after an embedded NUL.
 fn registry_string(path: &str, name: &str, allow_expand: bool) -> Checked<Option<String>> {
@@ -225,7 +371,7 @@ fn registry_string(path: &str, name: &str, allow_expand: bool) -> Checked<Option
     let flags = if allow_expand {
         RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND
     } else {
-        RRF_RT_REG_SZ
+        RRF_RT_REG_SZ | RRF_NOEXPAND
     };
     let mut buf = [0u16; 1024];
     let mut size = std::mem::size_of_val(&buf) as u32;
@@ -312,7 +458,7 @@ fn registry_binding(guid: &str) -> Checked<(Option<Effect>, bool)> {
     let clsid = registry_string(&path, "{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},7", false)?;
     let effect = select_effect(clsid.as_deref(), || {
         let key = format!(r"SOFTWARE\Classes\CLSID\{LEGACY_CLSID}");
-        let marker = registry_string(&key, "G321DirectEndpoint", false)?;
+        let marker = registry_string(&key, OWNER, false)?;
         let server = registry_string(&format!(r"{key}\InprocServer32"), "", marker.is_none())?
             .ok_or("G321 효과 모듈이 등록되지 않았습니다.")?;
         legacy_binding(
@@ -357,24 +503,31 @@ fn active_output() -> std::result::Result<(IMMDevice, Endpoint), String> {
                 return Err("G321 재생 장치의 인스턴스 ID가 일치하지 않습니다.".into());
             }
             let (effect, disabled) = registry_binding(guid)?;
-            let raw = string(&store, &SETTINGS);
-            drop(store);
-            let access = if effect.is_none() {
-                Access::Unregistered
-            } else if disabled {
-                Access::Disabled
-            } else if raw.is_err() {
-                // A failed read cannot be compared later, even after confirmation.
-                Access::Unavailable
+            let (snapshot, saved, access) = if effect == Some(Effect::Direct) {
+                drop(store);
+                let (text, access) = DirectKey::inspect(guid, disabled)?;
+                let decoded = decode_saved(text.as_deref());
+                (text, decoded, access)
             } else {
-                probe_access(&d)
-            };
-            let (snapshot, saved) = match raw {
-                Ok(text) => {
-                    let decoded = decode_saved(text.as_deref());
-                    (text, decoded)
+                let raw = string(&store, &SETTINGS);
+                drop(store);
+                let access = if effect.is_none() {
+                    Access::Unregistered
+                } else if disabled {
+                    Access::Disabled
+                } else if raw.is_err() {
+                    // A failed read cannot be compared later, even after confirmation.
+                    Access::Unavailable
+                } else {
+                    probe_access(&d)
+                };
+                match raw {
+                    Ok(text) => {
+                        let decoded = decode_saved(text.as_deref());
+                        (text, decoded, access)
+                    }
+                    Err(e) => (None, Err(e.to_string()), access),
                 }
-                Err(e) => (None, Err(e.to_string())),
             };
             found = Some((
                 d,
@@ -417,12 +570,12 @@ fn publish_to(
     confirmed: bool,
     cancelled: &AtomicBool,
 ) -> std::result::Result<Endpoint, String> {
-    let check_session = || {
+    let check_session = || -> Checked<()> {
         if output_session::testing()
             || !target_session.matches(expected)
             || cancelled.load(Ordering::Acquire)
         {
-            return Err("출력 모드의 대상 장치 또는 상태가 바뀌었습니다.");
+            return Err("출력 모드의 대상 장치 또는 상태가 바뀌었습니다.".into());
         }
         Ok(())
     };
@@ -433,9 +586,12 @@ fn publish_to(
     Settings::decode(&text)?;
     let (device, target) = active_output()?;
     check_target(expected, &target, confirmed)?;
+    let direct = target.effect == Some(Effect::Direct);
     unsafe {
+        // Direct output needs only identity data from MMDevice. Never probe or
+        // write the endpoint property store in read/write mode for this build.
         let store = device
-            .OpenPropertyStore(STGM_READWRITE)
+            .OpenPropertyStore(if direct { STGM_READ } else { STGM_READWRITE })
             .map_err(|e| format!("출력 설정을 쓰기용으로 열 수 없습니다. ({e})"))?;
         if !string(&store, &USB_PARENT)
             .map_err(|e| e.to_string())?
@@ -448,18 +604,32 @@ fn publish_to(
                 "G321 출력 상태가 변경되었습니다. 상태를 새로 고친 후 다시 시도하세요.".into(),
             );
         }
-        // Check again on the very store that will be written. A lost permission
-        // or failed read is not equivalent to an absent setting.
-        let latest = string(&store, &SETTINGS)
-            .map_err(|e| format!("기존 출력 설정을 다시 읽지 못해 저장하지 않았습니다. ({e})"))?;
-        expected.compare_snapshot(latest.as_deref(), confirmed)?;
-        check_session()?;
-        set_text(&store, &text).map_err(|e| format!("출력 설정 저장 실패 ({e})"))?;
-        check_session()?;
-        store
-            .Commit()
-            .map_err(|e| format!("출력 설정을 확인할 수 없습니다. ({e})"))?;
-        drop(store);
+        if direct {
+            drop(store);
+            check_session()?;
+            if windows_sys::Win32::UI::Shell::IsUserAnAdmin() == 0 {
+                return Err(
+                    "관리자 승인을 받은 출력 창에서만 EQ 설정을 저장할 수 있습니다.".into(),
+                );
+            }
+            let key = DirectKey::open(true)
+                .map_err(|rc| format!("G321 EQ 설정을 쓰기용으로 열 수 없습니다. ({rc})"))?;
+            key.store(expected, &text, confirmed, check_session)?;
+        } else {
+            // Check again on the very store that will be written. A lost permission
+            // or failed read is not equivalent to an absent setting.
+            let latest = string(&store, &SETTINGS).map_err(|e| {
+                format!("기존 출력 설정을 다시 읽지 못해 저장하지 않았습니다. ({e})")
+            })?;
+            expected.compare_snapshot(latest.as_deref(), confirmed)?;
+            check_session()?;
+            set_text(&store, &text).map_err(|e| format!("출력 설정 저장 실패 ({e})"))?;
+            check_session()?;
+            store
+                .Commit()
+                .map_err(|e| format!("출력 설정을 확인할 수 없습니다. ({e})"))?;
+            drop(store);
+        }
     }
     check_session()?;
     // A matching JSON string alone is not enough after a device or install change.
@@ -578,6 +748,107 @@ mod tests {
             CoUninitialize();
             result
         }
+    }
+
+    #[test]
+    fn direct_settings_roundtrip_in_a_disposable_user_key() -> Checked<()> {
+        // Never open the machine class, audio devices or any production value.
+        // Use a freshly created volatile test key and delete only that leaf.
+        struct Fixture(Vec<u16>);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let rc = unsafe {
+                    RegDeleteKeyExW(HKEY_CURRENT_USER, self.0.as_ptr(), KEY_WOW64_64KEY, 0)
+                };
+                assert_eq!(rc, 0, "temporary direct-settings key cleanup");
+            }
+        }
+        let guid = "{de651fe1-cbaa-4e95-ab97-1132a464b491}";
+        let nonce = GUID::new().map_err(|e| e.to_string())?;
+        let path = crate::wide(&format!(r"Software\G321-Settings-Test-{nonce:?}"));
+        let mut raw = std::ptr::null_mut();
+        let mut disposition = 0;
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                path.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_VOLATILE,
+                KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY,
+                std::ptr::null(),
+                &mut raw,
+                &mut disposition,
+            )
+        };
+        assert_eq!(rc, 0);
+        if disposition != REG_CREATED_NEW_KEY {
+            drop(DirectKey(raw));
+            return Err("refusing to reuse a registry fixture".into());
+        }
+        let _fixture = Fixture(path);
+        let key = DirectKey(raw);
+        let put = |name: &str, kind: u32, data: &[u16]| {
+            let rc = unsafe {
+                RegSetValueExW(
+                    key.0,
+                    crate::wide(name).as_ptr(),
+                    0,
+                    kind,
+                    data.as_ptr().cast(),
+                    std::mem::size_of_val(data) as u32,
+                )
+            };
+            assert_eq!(rc, 0);
+        };
+        let mut expected = snapshot(None);
+        expected.id = format!("{{0.0.0.00000000}}.{guid}");
+        let json = serde_json::to_string(&Settings::default()).unwrap();
+        put(OWNER, REG_SZ, &crate::wide(guid));
+        assert_eq!(key.current(guid).unwrap_err(), UPDATE_REQUIRED);
+        assert!(key.store(&expected, &json, false, || Ok(())).is_err());
+        assert_eq!(key.read_string(DIRECT_SETTINGS)?, None);
+        put(DIRECT_VERSION, REG_SZ, &crate::wide("1"));
+        assert!(key.current(guid).is_err());
+        put(DIRECT_VERSION, REG_DWORD, &[2, 0]);
+        assert!(key.current(guid).is_err());
+        put(DIRECT_VERSION, REG_DWORD, &[1, 0]);
+        assert_eq!(key.current(guid)?, None);
+        assert!(key.current(LEGACY_CLSID).is_err());
+        assert!(
+            key.store(&expected, &json, false, || Err("cancelled".into()))
+                .is_err()
+        );
+        assert_eq!(key.current(guid)?, None);
+        key.store(&expected, &json, false, || Ok(()))?;
+        let saved = key.current(guid)?;
+        assert_eq!(saved.as_deref(), Some(json.as_str()));
+        assert!(decode_saved(saved.as_deref())?.is_some());
+        assert!(key.store(&expected, &json, true, || Ok(())).is_err());
+        put(DIRECT_SETTINGS, REG_EXPAND_SZ, &crate::wide(&json));
+        assert!(key.current(guid).is_err());
+        for invalid in [&[65u16][..], &[65, 0, 66, 0], &[0xd800, 0]] {
+            put(DIRECT_SETTINGS, REG_SZ, invalid);
+            assert!(key.current(guid).is_err());
+        }
+        let boundary = "A".repeat(DIRECT_BYTES / 2 - 1);
+        put(DIRECT_SETTINGS, REG_SZ, &crate::wide(&boundary));
+        assert_eq!(key.current(guid)?, Some(boundary.clone()));
+        put(DIRECT_SETTINGS, REG_SZ, &crate::wide(&(boundary + "B")));
+        assert!(key.current(guid).is_err());
+        put(DIRECT_SETTINGS, REG_SZ, &crate::wide("invalid"));
+        let invalid = Endpoint {
+            id: expected.id.clone(),
+            ..snapshot(Some("invalid"))
+        };
+        assert!(key.store(&invalid, &json, false, || Ok(())).is_err());
+        key.store(&invalid, &json, true, || Ok(()))?;
+        assert_eq!(key.current(guid)?.as_deref(), Some(json.as_str()));
+        put(OWNER, REG_SZ, &crate::wide(LEGACY_CLSID));
+        assert!(key.store(&invalid, &json, true, || Ok(())).is_err());
+        put(OWNER, REG_EXPAND_SZ, &crate::wide(guid));
+        assert!(key.current(guid).is_err());
+        Ok(())
     }
 
     #[test]
