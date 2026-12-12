@@ -1,5 +1,7 @@
 //! Windows endpoint effect. Only initialization and control threads use COM properties.
 #![allow(non_snake_case)]
+#[cfg(feature = "direct-registration")]
+mod aggregate;
 mod live;
 use g321_peq::{LiveProcessor, Processor, Updates};
 #[cfg(not(feature = "direct-registration"))]
@@ -532,8 +534,18 @@ impl IClassFactory_Impl for Factory_Impl {
         unsafe {
             *out = ptr::null_mut();
         }
+        #[cfg(not(feature = "direct-registration"))]
         if outer.as_ref().is_some() {
             return Err(CLASS_E_NOAGGREGATION.into());
+        }
+        #[cfg(feature = "direct-registration")]
+        if let Some(controller) = outer.as_ref() {
+            if unsafe { *iid } != IUnknown::IID {
+                return Err(E_NOINTERFACE.into());
+            }
+            // Only the controlling object receives the private IUnknown.
+            unsafe { *out = aggregate::create(self.class, controller)?.into_raw() };
+            return Ok(());
         }
         let effect: IAudioProcessingObject = Effect {
             class: self.class,

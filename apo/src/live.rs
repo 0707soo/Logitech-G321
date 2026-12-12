@@ -16,6 +16,10 @@ const PERIOD: Duration = Duration::from_millis(125);
 const MAX_READERS: usize = 8;
 static READERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 
+// The live-reader and aggregation tests observe the same module unload state.
+#[cfg(all(test, feature = "direct-registration"))]
+pub(super) static MODULE_TEST: Mutex<()> = Mutex::new(());
+
 // A stopped reader may still be returning from COM. Never wait indefinitely on
 // teardown, and prevent COM unloading the module until the OS thread has exited.
 fn reap(readers: &mut Vec<JoinHandle<()>>) {
@@ -411,6 +415,8 @@ mod tests {
         change: impl Fn(&str),
         retarget: impl FnOnce(),
     ) {
+        #[cfg(feature = "direct-registration")]
+        let _guard = MODULE_TEST.lock().unwrap();
         let mut stream = binding.prepare(48000, 2, 128).unwrap();
         let mut wait_for = |db: f32| {
             let target = 0.25 * 10f32.powf(db / 20.);
