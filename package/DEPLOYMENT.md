@@ -1,16 +1,16 @@
-﻿# G321 Control · Windows 10 APO 패키지
+# G321용 Windows APO 패키지
 
-대상은 Windows 10 22H2 x64 (19045), USB 046D:0B39의 MI_00, 헤드폰 노드다. ZIP 안의 component는 SoftwareComponent INF·CAT·DLL, extension은 Extension INF·CAT이다. Windows가 기본 USB Audio 드라이버를 계속 사용한다. G321 하드웨어 EQ는 미확인이다.
+이 문서는 별도로 빌드하고 서명하는 APO 개발 패키지에만 해당한다. GitHub Releases의 휴대용 시험판에는 APO와 설치 스크립트가 없다. 대상은 Windows 10 22H2 x64(빌드 19045)의 G321 USB 헤드폰 출력이다. ZIP 안의 component는 SoftwareComponent INF·CAT·DLL, extension은 Extension INF·CAT이다. Windows가 기본 USB Audio 드라이버를 계속 사용한다. G321 하드웨어 EQ는 미확인이다.
 
 ## 설치 전 확인
 
-압축을 풀고 x64 Windows PowerShell에서 다음 명령을 실행한다.
+APO 패키지의 압축을 풀고, 그 폴더에서 x64 Windows PowerShell로 아래 명령을 실행한다. 이 명령은 설치하지 않는다.
 
 ```powershell
 .\Manage-G321.ps1 -Action Plan | Format-List
 ```
 
-Plan은 현재 G321 재생 엔드포인트의 ID, Microsoft SFX/MFX와 두 카탈로그의 서명 상태를 표시한다. 실측한 기본 효과 체인과 값·형식이 다르거나 기존 사용자 FX 그룹이 있으면 설치를 중단한다. 이 버전은 등록값이 일치하는 Windows 10 시스템을 대상으로 한다. 여러 G321 수신기가 연결되어 있으면 하나만 연결한 상태에서 진행한다. PnP의 등록 단위는 USB 모델과 인터페이스이므로 이후 동일 모델을 연결하면 같은 확장이 매칭될 수 있다.
+`Plan`은 G321 재생 장치 ID, 기존 Microsoft 오디오 효과, 카탈로그 두 개의 서명 상태를 표시한다. 실측한 기본 효과 체인과 값·형식이 다르거나 기존 사용자 FX 그룹이 있으면 설치를 중단한다. 이 버전은 등록값이 일치하는 Windows 10 시스템을 대상으로 한다. 여러 G321 수신기가 연결되어 있으면 하나만 연결한 상태에서 진행한다. PnP의 등록 단위는 USB 모델과 인터페이스이므로 이후 동일 모델을 연결하면 같은 확장이 매칭될 수 있다.
 
 기존 MSFX 설정은 그대로 두고 G321 오디오 인터페이스 GLOBAL의 FX 그룹에서 헤드폰 노드에만 연결한다. Microsoft 표시 이름, 효과 제어판, SFX·MFX CLSID와 각각의 기본 모드는 원래 값을 사용한다. 별도 EFX 슬롯과 스트리밍 모드에 G321 PEQ를 넣는다. 장치별 음량, 기본 출력, 마이크, 향상 기능 사용 여부는 설치 관리자가 조절하지 않는다. Windows의 오디오 향상 기능이 꺼져 있으면 이를 결과 기록에 포함한다.
 
@@ -38,7 +38,7 @@ signtool verify /v /kp /c extension\g321extension.cat extension\g321extension.in
 .\tools\Test-G321Package.ps1 -Package <새 ZIP을 푼 폴더> -ManifestOnly
 ```
 
-빌더는 서명된 두 CAT과 소속 파일을 확인하고 새 체크섬과 ZIP을 만든다. `-ManifestOnly`는 파일 목록과 해시만 검사하며 배포자 신원이나 PETrust를 증명하지 않는다. ZIP 안의 스크립트를 검증용으로 실행하지 않는다.
+빌더는 서명된 두 CAT과 소속 파일을 확인하고 새 체크섬과 ZIP을 만든다. `-ManifestOnly`는 파일 목록과 해시만 검사하며 배포자 신원이나 PETrust를 증명하지 않는다. 파일 검증에는 소스 저장소의 검사 스크립트를 사용한다. ZIP 안의 스크립트를 실행하지 않는다.
 
 `Test-G321Package.ps1 -MockOnly`와 `Test-G321Recovery.ps1 -SelfTest`는 장치와 레지스트리를 건드리지 않는다. 옵션을 생략한 패키지 시험은 서명 전 빌드 전용이며, G321을 연결한 일반 사용자 PowerShell에서만 실행한다. 원본과 같은 INF인지 확인하고 소스 체크아웃의 확장 INF로 임시 HKCU 키를 시험한다. 실제 설치는 호출하지 않는다.
 
@@ -51,7 +51,11 @@ signtool verify /v /kp /c extension\g321extension.cat extension\g321extension.in
 .\Manage-G321.ps1 -Action Status | Format-List
 ```
 
-관리자는 설치 전에 현재 Render 키와 권한을 %ProgramFiles%\G321 Control\Backups에 저장하고 두 번 내보낸 결과가 같은지 확인한다. 별도의 복원 리허설은 일반 사용자 PowerShell에서 Test-G321Recovery.ps1 -Backup <백업 폴더>로 수행한다. 복원 리허설은 백업 원본을 읽기만 하며, 모든 키 경로를 임시 HKCU 경로로 다시 만든다. 관리자 권한으로는 실행할 수 없다. PnPUtil은 구성 요소를 먼저 스테이징한 뒤 확장을 적용한다. 설치 중 실패하면 이번 호출에서 새로 스테이징한 패키지만 역순으로 제거한다. 확장 제거에 실패하거나 재시작이 필요하면 구성 요소를 남겨 둔다. 롤백이 끝나지 않았다면 표시된 두 오류와 남은 패키지를 확인한 뒤 다시 시도한다. Windows가 재시작을 요구하면 작업을 저장한 뒤 재시작하고 Status에서 PEQ=True와 원래 Microsoft CLSID 둘을 확인한다. 구성 요소 단계에서 중단된 경우 재시작 후 Status에서 PEQ=False이면 같은 버전으로 Install을 다시 실행한다. 스테이징만으로는 로드나 음질 개선을 확정할 수 없다.
+관리자는 설치 전에 현재 Render 키와 권한을 %ProgramFiles%\G321 Control\Backups에 저장하고 두 번 내보낸 결과가 같은지 확인한다. 별도의 복원 리허설은 일반 사용자 PowerShell에서 Test-G321Recovery.ps1 -Backup <백업 폴더>로 수행한다. 복원 리허설은 백업 원본을 읽기만 하며, 모든 키 경로를 임시 HKCU 경로로 다시 만든다. 관리자 권한으로는 실행할 수 없다.
+
+PnPUtil은 구성 요소를 먼저 스테이징한 뒤 확장을 적용한다. 설치 중 실패하면 이번 호출에서 새로 스테이징한 패키지만 역순으로 제거한다. 확장 제거에 실패하거나 재시작이 필요하면 구성 요소를 남겨 둔다. 롤백이 끝나지 않았다면 표시된 두 오류와 남은 패키지를 확인한 뒤 다시 시도한다.
+
+Windows가 재시작을 요구하면 작업을 저장한 뒤 재시작하고 Status에서 PEQ=True와 원래 Microsoft CLSID 둘을 확인한다. 구성 요소 설치 뒤 재시작하라는 안내가 나오면 PC를 재시작한다. 그 뒤 `Status`에서 `PEQ=False`라면 같은 버전으로 `Install`을 다시 실행한다. 스테이징만으로는 로드나 음질 개선을 확정할 수 없다.
 
 제거 시 같은 리비전의 패키지를 사용한다. 두 패키지의 드라이버 저장소 원본 INF 이름·공급자·파일 해시를 모두 확인한 뒤 해당 oem 번호만 사용한다. 장치 분리 중에도 제거를 요청할 수 있다. 확장 제거에 재시작이 필요하면 재시작 후 같은 버전으로 Remove를 다시 실행한다.
 
@@ -66,7 +70,5 @@ signtool verify /v /kp /c extension\g321extension.cat extension\g321extension.in
 
 1. 같은 음량·공유 모드·48 kHz 스테레오·Microsoft 효과 설정으로 설치 전 250 Hz와 4 kHz 신호의 RMS를 기록한다. 다른 출력 1개 이상과 G321 마이크의 효과 체인·동작도 기록한다. 청력 보호를 위해 낮은 레벨에서 시작한다.
 2. 설치 후 새 스트림을 열고 Status 및 Windows 오디오 추적으로 G321 그래프의 APO 로드를 확인한다. 설치 전과 같은 신호를 같은 조건에서 측정해 g321-peq 합산 응답과 비교한다. WASAPI 루프백의 캡처 지점이 EFX 앞이면 EFX를 측정할 수 없으므로 헤드폰 커플러 및 독립 입력을 사용한다. 다른 출력과 마이크의 결과도 전후 비교한다.
-3. 1.1 구성 요소와 한국어 GUI를 사용한다. GUI에서 **원음 (EQ 끔)**을 선택한 뒤 **G321 출력에 설정 저장**을 누르면 활성 G321 재생 엔드포인트의 전용 속성 {D22C0B6A-CBAA-4E95-AB97-1132A464B491},3에 PEQ·Bypass 설정을 기록한다. 저장 여부를 다시 읽어 확인하고 그래프가 재초기화된 뒤 같은 신호를 측정한다. 기존 인스턴스는 초기화 당시 설정을 유지한다. 접근 거부 시 GUI는 저장 실패를 표시한다. 장치 등록 상태 표시는 오디오 엔진 로드의 증거로 사용할 수 없다. Windows 전체 향상 기능을 끄면 Microsoft 효과도 함께 꺼져 PEQ 단독 Bypass 비교에 사용할 수 없다.
+3. 설치한 APO 패키지와 같은 배포본의 GUI를 사용한다. GUI에서 **원음 (EQ 끔)**을 선택한 뒤 **G321 출력에 설정 저장**을 누르면 활성 G321 재생 엔드포인트의 전용 속성 {D22C0B6A-CBAA-4E95-AB97-1132A464B491},3에 PEQ·Bypass 설정을 기록한다. 저장 여부를 다시 읽어 확인하고 그래프가 재초기화된 뒤 같은 신호를 측정한다. 기존 인스턴스는 초기화 당시 설정을 유지한다. 접근 거부 시 GUI는 저장 실패를 표시한다. 장치 등록 상태 표시는 오디오 엔진 로드의 증거로 사용할 수 없다. Windows 전체 향상 기능을 끄면 Microsoft 효과도 함께 꺼져 PEQ 단독 Bypass 비교에 사용할 수 없다.
 4. G HUB 실행, 다른 출력 전환, G321 재연결, 재부팅 후 재측정한다. 제거 후 원래 효과 체인과 출력 레벨이 복구되었는지 기록한다. 서명 전 독립 호스트 결과와 실제 audiodg·음향 측정 결과는 구분한다.
-
-
