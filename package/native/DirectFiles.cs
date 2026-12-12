@@ -20,6 +20,12 @@ internal static partial class Setup
         new DirectFiles(files).Restore();
     }
 
+    // Only the explicit removal action can pass the verified preview.6 payload.
+    private static void RemovePreview6(Dictionary<string, byte[]> files)
+    {
+        new DirectFiles(files, true).Restore();
+    }
+
     internal static void TestFiles()
     {
         DirectFiles.Fixtures();
@@ -36,13 +42,17 @@ internal static partial class Setup
         private const int RecordLimit = 8192;
 
         private readonly Dictionary<string, byte[]> files;
-        private readonly string root, legacy, state, backups, app, direct, dll, pending, active;
-        private readonly string manifest;
+        private readonly string root, legacy, previous, normal, recovery, state;
+        private readonly string backups, app, direct, dll, pending, active, manifest;
+        private readonly bool preview6;
 
-        internal DirectFiles(Dictionary<string, byte[]> payload)
+        internal DirectFiles(Dictionary<string, byte[]> payload, bool recoveringPreview6 = false)
         {
             if (!Administrator() || !Environment.Is64BitProcess)
                 throw new UnauthorizedAccessException("64비트 관리자 권한으로 다시 실행하세요.");
+            if (recoveringPreview6 && (RecoveryOnly || !payload.ContainsKey("BUILD-INFO.txt")))
+                throw new InvalidOperationException("preview.6 제거 전용 설치 파일을 확인하세요.");
+            preview6 = recoveringPreview6;
             files = payload;
             manifest = Manifest(payload);
             string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
@@ -52,7 +62,10 @@ internal static partial class Setup
             VerifyPath(programFiles, true, false);
             root = Path.Combine(programFiles, "G321 Control");
             legacy = Path.Combine(root, "Backups");
-            state = Path.Combine(root, "NativeState-v2");
+            previous = Path.Combine(root, "NativeState-v2");
+            normal = Path.Combine(root, "NativeState-v3");
+            recovery = Path.Combine(root, "NativeRecovery-v6");
+            state = preview6 ? recovery : RecoveryOnly ? previous : normal;
             backups = JournalFolder();
             app = Path.Combine(root, "App");
             direct = Path.Combine(root, "Direct");
@@ -68,44 +81,60 @@ internal static partial class Setup
                 || Exists(Path.Combine(folder, "Direct-native.pending"));
         }
 
-        // A user may have recreated the old folder. Never look below a link,
-        // untrusted owner or writable directory, even to check for an archive.
-        // Neither a clean install nor receipt-based recovery trusts its contents.
-        private bool TrustedLegacyFolder()
+        // Only inspect the directory itself until trust is established. An
+        // individual FullControl grant invalidates v2 even with an admin owner.
+        // Never read, move, repair or delete anything below an untrusted folder.
+        private static bool TrustedPriorFolder(string folder, bool shared)
         {
             try
             {
-                if (!Exists(legacy)) return false;
-                FileAttributes flags = File.GetAttributes(legacy);
+                if (!Exists(folder)) return false;
+                FileAttributes flags = File.GetAttributes(folder);
                 if ((flags & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
                     return false;
-                VerifyPath(legacy, true, false, true);
+                // Only the older, shared Backups container may grant read/list.
+                VerifyPath(folder, true, !shared, shared);
                 return true;
             }
             catch (UnauthorizedAccessException) { return false; }
             catch (System.Security.SecurityException) { return false; }
         }
 
-        // Older installers shared Backups. It may grant read/list access.
-        // Never change its ACL, migrate records, or put new installs there.
+        private static void SelectRecord(ref string selected, string folder)
+        {
+            if (!HasRecord(folder)) return;
+            if (selected != null)
+                throw new InvalidDataException("두 폴더에 설치 기록이 남아 있어 작업을 중단했습니다.");
+            selected = folder;
+        }
+
         private string JournalFolder()
         {
             if (!Exists(root)) return state;
             VerifyPath(root, true, false);
-            bool recovering = false;
-            if (TrustedLegacyFolder())
+            string selected = null;
+            if (TrustedPriorFolder(legacy, true))
             {
                 if (Exists(Path.Combine(legacy, "Direct-active.json")))
                     throw new IOException("이전 직접 등록 기록이 남아 있습니다. 해당 버전의 설치 파일로 제거하세요.");
-                recovering = HasRecord(legacy);
+                SelectRecord(ref selected, legacy);
             }
-            if (Exists(state))
+            if (TrustedPriorFolder(previous, false)) SelectRecord(ref selected, previous);
+            else if (RecoveryOnly && Exists(previous))
+                throw new UnauthorizedAccessException("preview.4 복구 경로의 소유자 또는 권한을 확인하세요: " + previous);
+
+            foreach (string folder in new[] { normal, recovery })
             {
-                VerifyPath(state, true, true);
-                if (recovering && HasRecord(state))
-                    throw new InvalidDataException("두 폴더에 설치 기록이 남아 있어 작업을 중단했습니다.");
+                if (!Exists(folder)) continue;
+                VerifyPath(folder, true, folder != normal, folder == normal);
+                SelectRecord(ref selected, folder);
             }
-            return recovering ? legacy : state;
+            if (selected == null || selected == state) return state;
+            if (RecoveryOnly && selected == legacy) return legacy;
+            if (preview6 && selected == previous) return previous;
+            if (selected == recovery)
+                throw new IOException("preview.6 제거 복구가 남아 있습니다. 같은 메뉴에서 제거를 다시 실행하세요.");
+            throw new IOException("다른 버전의 설치 기록이 남아 있습니다. 해당 버전의 제거 도구를 사용하세요.");
         }
 
         private static void CheckClosed()
@@ -132,7 +161,7 @@ internal static partial class Setup
             return sid != null && (sid.Value == Admin || sid.Value == SystemSid || sid.Value == Installer);
         }
 
-        private static bool ProtectedAcl(RawSecurityDescriptor descriptor, bool restricted, bool legacyContainer = false)
+        private static bool ProtectedAcl(RawSecurityDescriptor descriptor, bool restricted, bool readOnlyContainer = false)
         {
             if (!Trusted(descriptor.Owner) || descriptor.DiscretionaryAcl == null) return false;
             foreach (GenericAce entry in descriptor.DiscretionaryAcl)
@@ -145,14 +174,14 @@ internal static partial class Setup
                 if (Trusted(grant.SecurityIdentifier)) continue;
                 if (restricted || (grant.AccessMask & 0x500D0156) != 0) return false;
                 // Only read/list, traverse, read permissions and synchronize.
-                // No unrecognized rights on the shared legacy container.
+                // No unrecognized rights on a shared container.
                 const int ReadExecute = unchecked((int)0xA01200A9);
-                if (legacyContainer && (grant.AccessMask & ~ReadExecute) != 0) return false;
+                if (readOnlyContainer && (grant.AccessMask & ~ReadExecute) != 0) return false;
             }
             return true;
         }
 
-        private static void VerifyPath(string path, bool directory, bool restricted, bool legacyContainer = false)
+        private static void VerifyPath(string path, bool directory, bool restricted, bool readOnlyContainer = false)
         {
             FileAttributes flags = File.GetAttributes(path);
             if ((flags & FileAttributes.ReparsePoint) != 0 || ((flags & FileAttributes.Directory) != 0) != directory)
@@ -162,7 +191,7 @@ internal static partial class Setup
                 ? (FileSystemSecurity)Directory.GetAccessControl(path, sections)
                 : File.GetAccessControl(path, sections);
             var descriptor = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
-            if (!ProtectedAcl(descriptor, restricted, legacyContainer))
+            if (!ProtectedAcl(descriptor, restricted, readOnlyContainer))
                 throw new UnauthorizedAccessException("설치 경로의 소유자 또는 권한을 확인하세요: " + path);
         }
 
@@ -175,13 +204,18 @@ internal static partial class Setup
             return sddl;
         }
 
-        private static void CreateFolder(string path, bool restricted, bool audio)
+        // List/traverse only on the normal state directory itself, so browsing
+        // it does not require an Explorer permission grant. No inheritance:
+        // journal data is created with its own admin/SYSTEM-only DACL.
+        private const string ListOnly = "(A;;0x1200A9;;;BU)";
+
+        private static void CreateFolder(string path, bool restricted, bool audio, bool listOnly = false)
         {
             if (Exists(path)) throw new IOException("기존 경로는 덮어쓰지 않습니다: " + path);
             var security = new DirectorySecurity();
-            security.SetSecurityDescriptorSddlForm(Descriptor(true, restricted, audio));
+            security.SetSecurityDescriptorSddlForm(Descriptor(true, restricted, audio) + (listOnly ? ListOnly : ""));
             Directory.CreateDirectory(path, security);
-            VerifyPath(path, true, restricted);
+            VerifyPath(path, true, restricted && !listOnly, listOnly);
         }
 
         private static void WriteNew(string path, byte[] bytes, bool restricted, bool audio)
@@ -422,7 +456,7 @@ internal static partial class Setup
 
         internal void Deploy()
         {
-            if (RecoveryOnly) throw new InvalidOperationException("이 복구 도구는 설치할 수 없습니다.");
+            if (RecoveryOnly || preview6) throw new InvalidOperationException("이 복구 도구는 설치할 수 없습니다.");
             if (backups != state || Exists(app) || Exists(direct) || Exists(active) || Exists(pending))
                 throw new IOException("기존 설치가 남아 있습니다. 해당 버전의 설치 파일로 먼저 제거하세요.");
             Target device = FindTarget();
@@ -430,9 +464,9 @@ internal static partial class Setup
             if (!Exists(root)) CreateFolder(root, false, true);
             if (JournalFolder() != state || HasRecord(state))
                 throw new IOException("설치 기록이 변경되어 설치를 중단했습니다.");
-            if (!Exists(state)) CreateFolder(state, true, false);
+            if (!Exists(state)) CreateFolder(state, true, false, true);
             var record = new Record(Guid.NewGuid().ToString("N"), device, manifest);
-            // Staging is private. No installed path or registration is touched
+            // Staging is write-protected. No installed path or registration is touched
             // until the complete trees and durable archive have been checked.
             Prepare(record, false);
             Prepare(record, true);
@@ -477,16 +511,16 @@ internal static partial class Setup
             // Rebuild every other byte from the original EXE and the live receiver.
             var expected = new Record(parts[1], device, inventory);
             if (PayloadHash(expected.Marker) != PayloadHash(appMarker))
-                throw new InvalidDataException("설치 당시의 G321 수신기와 preview.4 설치 파일이 일치하지 않습니다.");
+                throw new InvalidDataException("설치 당시의 G321 수신기 또는 설치 파일이 일치하지 않습니다.");
             return expected;
         }
 
         private string RecoverMissingJournal()
         {
-            if (!RecoveryOnly || backups != state || JournalFolder() != state || HasRecord(state))
+            if ((!RecoveryOnly && !preview6) || backups != state || JournalFolder() != state || HasRecord(state))
                 throw new InvalidOperationException("기존 설치 기록을 덮어쓸 수 없습니다.");
             if (!Exists(app) || !Exists(direct))
-                throw new InvalidDataException("복구할 preview.4 앱과 EQ 모듈이 모두 있어야 합니다.");
+                throw new InvalidDataException("복구할 앱과 EQ 모듈이 모두 있어야 합니다.");
             VerifyPath(app, true, false);
             VerifyPath(direct, true, false);
             byte[] appMarker = ReadBounded(Path.Combine(app, Receipt), 256, false);
@@ -494,8 +528,12 @@ internal static partial class Setup
             Record record = Reconstruct(appMarker, dllMarker, FindTarget(), manifest);
             VerifyTree(record, app, false, true);
             VerifyTree(record, direct, true, true);
-            string old = Path.Combine(legacy, Path.GetFileName(Archive(record)));
-            if (TrustedLegacyFolder() && Exists(old)) CheckContent(old, record.Bytes, true);
+            string prior = preview6 ? previous : legacy;
+            if (TrustedPriorFolder(prior, !preview6))
+            {
+                string old = Path.Combine(prior, Path.GetFileName(Archive(record)));
+                if (Exists(old)) CheckContent(old, record.Bytes, true);
+            }
             CheckClosed();
             if (JournalFolder() != state || HasRecord(state) || Exists(Stage(record, true)) || Exists(Stage(record, false)))
                 throw new InvalidDataException("다른 설치 작업 또는 임시 파일이 남아 있습니다.");
@@ -506,7 +544,7 @@ internal static partial class Setup
 
         internal void Restore()
         {
-            string recovered = RecoveryOnly && backups == state && !HasRecord(state)
+            string recovered = (RecoveryOnly || preview6) && backups == state && !HasRecord(state)
                 ? RecoverMissingJournal() : null;
             RestoreRecord(recovered);
         }
@@ -522,6 +560,18 @@ internal static partial class Setup
             CheckPair(record, false);
             if (registered)
             {
+                if (preview6)
+                {
+                    // An active preview.6 installation must still have both
+                    // verified trees. Only pending (already unregistered) cleanup
+                    // can resume from a partial stage without the receiver.
+                    if (!Exists(app) || !Exists(direct))
+                        throw new InvalidDataException("preview.6 설치 파일이 일부 누락되어 제거를 중단했습니다.");
+                    Target live = FindTarget();
+                    if (!String.Equals(live.Endpoint, record.Device.Endpoint, StringComparison.OrdinalIgnoreCase)
+                        || !String.Equals(live.Parent, record.Device.Parent, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("preview.6 설치 당시와 G321 연결이 다릅니다.");
+                }
                 Unregister(record.Device, dll);
                 CheckContent(active, record.Bytes, true);
                 File.Move(active, pending);
@@ -579,7 +629,10 @@ internal static partial class Setup
             Reject(delegate { Record.Parse(changed, inventory); });
             var normal = new RawSecurityDescriptor(Descriptor(true, false, true));
             var adminOnly = new RawSecurityDescriptor(Descriptor(false, true, false));
+            var listed = new RawSecurityDescriptor(Descriptor(true, true, false) + ListOnly);
             var writable = new RawSecurityDescriptor("O:BAG:BAD:P(A;;FA;;;BU)");
+            var perUser = new RawSecurityDescriptor(
+                "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-1-2-3-1001)");
             var foreign = new RawSecurityDescriptor("O:BUG:BAD:P(A;;FA;;;BA)");
             var inheritedRead = new RawSecurityDescriptor("O:BAG:BAD:(A;ID;0x1200A9;;;BU)(A;;FA;;;BA)");
             var deleteChild = new RawSecurityDescriptor("O:BAG:BAD:(A;ID;0x40;;;BU)(A;;FA;;;BA)");
@@ -587,6 +640,8 @@ internal static partial class Setup
                 || !ProtectedAcl(inheritedRead, false, true) || ProtectedAcl(inheritedRead, true)
                 || ProtectedAcl(writable, false) || ProtectedAcl(foreign, false)
                 || ProtectedAcl(writable, false, true) || ProtectedAcl(foreign, false, true)
+                || ProtectedAcl(perUser, true) || ProtectedAcl(perUser, false)
+                || !ProtectedAcl(listed, false, true) || ProtectedAcl(listed, true)
                 || ProtectedAcl(deleteChild, false, true))
                 throw new InvalidOperationException("Deployment permissions fixture failed.");
         }

@@ -21,6 +21,7 @@ internal static partial class Setup
 #endif
 
     private const string ResourceName = "G321.Setup.Payload.zip";
+    private const string Preview6Resource = "G321.Setup.Preview6Payload.zip";
     private const string ManifestName = "SHA256SUMS.txt";
     private const int FileLimit = 12 * 1024 * 1024;
     private const int TotalLimit = 24 * 1024 * 1024;
@@ -34,12 +35,12 @@ internal static partial class Setup
     private static int Main(string[] args)
     {
         bool interactive = args.Length == 0;
-        bool delegated = args.Length == 1 && (args[0] == "--elevated-install" || args[0] == "--elevated-remove");
+        bool delegated = args.Length == 1 && (args[0] == "--elevated-install" || args[0] == "--elevated-remove" || args[0] == "--elevated-remove-preview6");
         try
         {
             Console.OutputEncoding = new UTF8Encoding(false);
             string action = interactive ? PromptAction() : args.Length == 1 ? args[0] : "";
-            if (delegated) action = args[0] == "--elevated-install" ? "--install" : "--remove";
+            if (delegated) action = "--" + args[0].Substring("--elevated-".Length);
             if (action == "--quit") return 0;
             switch (action)
             {
@@ -56,10 +57,12 @@ internal static partial class Setup
                     return 0;
                 case "--verify":
                     ReadPayload();
+                    if (HasPreview6Recovery()) ReadPayload(Preview6Resource);
                     Console.WriteLine("PASS: embedded file inventory, SHA-256 and Windows x64 images. No setup was performed.");
                     return 0;
                 case "--plan":
                     ReadPayload();
+                    if (HasPreview6Recovery()) ReadPayload(Preview6Resource);
                     Console.WriteLine("Windows 10 22H2 또는 Windows 11 24H2·25H2 x64와 G321 LIGHTSPEED USB 수신기 한 대가 필요합니다.");
                     Console.WriteLine("G321 출력에만 자체 EQ 효과를 등록합니다. 드라이버나 Windows 보호 설정은 변경하지 않습니다.");
                     Console.WriteLine(RecoveryOnly ? "이 복구 도구는 preview.4 제거만 지원합니다. 지금은 PC를 변경하지 않았습니다." : "이 단계에서는 설치하지 않았습니다.");
@@ -71,14 +74,18 @@ internal static partial class Setup
                     return 0;
                 case "--install":
                 case "--remove":
+                case "--remove-preview6":
+                    bool prior6 = action == "--remove-preview6";
+                    if (prior6 && !HasPreview6Recovery())
+                        throw new InvalidOperationException("이 설치 파일에는 preview.6 제거 복구가 없습니다.");
                     if (RecoveryOnly && action == "--install")
                         throw new InvalidOperationException("이 복구 도구는 preview.4 제거만 지원합니다.");
                     CheckPlatform();
-                    Dictionary<string, byte[]> files = ReadPayload();
+                    Dictionary<string, byte[]> files = ReadPayload(prior6 ? Preview6Resource : ResourceName);
                     if (!Administrator())
                     {
                         if (delegated) throw new InvalidOperationException("관리자 권한이 필요합니다.");
-                        var elevatedAction = action == "--install" ? "--elevated-install" : "--elevated-remove";
+                        var elevatedAction = "--elevated-" + action.Substring(2);
                         var info = new ProcessStartInfo(Assembly.GetEntryAssembly().Location, elevatedAction);
                         info.UseShellExecute = true;
                         info.Verb = "runas";
@@ -106,7 +113,8 @@ internal static partial class Setup
                                 Install(files);
                                 ActivateAudio(askAudio);
                             }
-                            else RemoveWithAudioRetry(files, askAudio);
+                            else RemoveWithAudioRetry(prior6 ? (Action)delegate { RemovePreview6(files); }
+                                : delegate { Remove(files); }, askAudio);
                         }
                         finally { if (owned) gate.ReleaseMutex(); }
                     }
@@ -172,9 +180,9 @@ internal static partial class Setup
         }
     }
 
-    private static void RemoveWithAudioRetry(Dictionary<string, byte[]> files, bool allowPrompt)
+    private static void RemoveWithAudioRetry(Action remove, bool allowPrompt)
     {
-        try { Remove(files); }
+        try { remove(); }
         catch (PendingApoDelete cleanup)
         {
             Console.Error.WriteLine("등록 해제 후 EQ DLL 정리가 남아 있습니다.");
@@ -186,7 +194,7 @@ internal static partial class Setup
                     + error.Message, cleanup);
             }
             // At most one retry, using the same verified pending journal.
-            Remove(files);
+            remove();
         }
     }
 
@@ -219,12 +227,14 @@ internal static partial class Setup
     {
         Console.WriteLine(RecoveryOnly ? "G321 Control | preview.4 제거 복구" : "G321 Control | EQ 직접 등록 시험판");
         Console.WriteLine(RecoveryOnly ? "1. 파일 검사   2. preview.4 제거   0. 닫기" : "1. 설치 전 확인   2. 설치   3. 제거   0. 닫기");
+        if (HasPreview6Recovery()) Console.WriteLine("4. preview.6 제거 복구");
         Console.Write("번호를 입력하세요: ");
         switch ((Console.ReadLine() ?? "").Trim())
         {
             case "1": return "--plan";
             case "2": return RecoveryOnly ? "--remove" : "--install";
             case "3": return RecoveryOnly ? "--quit" : "--remove";
+            case "4": return HasPreview6Recovery() ? "--remove-preview6" : "--quit";
             default: return "--quit";
         }
     }
@@ -252,9 +262,14 @@ internal static partial class Setup
         }
     }
 
-    private static Dictionary<string, byte[]> ReadPayload()
+    private static bool HasPreview6Recovery()
     {
-        using (Stream input = Assembly.GetEntryAssembly().GetManifestResourceStream(ResourceName))
+        return !RecoveryOnly && Assembly.GetEntryAssembly().GetManifestResourceInfo(Preview6Resource) != null;
+    }
+
+    private static Dictionary<string, byte[]> ReadPayload(string resource = ResourceName)
+    {
+        using (Stream input = Assembly.GetEntryAssembly().GetManifestResourceStream(resource))
         {
             if (input == null) throw new InvalidDataException("설치 파일 안에 앱 패키지가 없습니다.");
             return ReadPayloadArchive(input, true);

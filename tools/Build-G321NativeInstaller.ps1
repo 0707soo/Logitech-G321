@@ -4,12 +4,14 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$AppZipSha256,
     [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{40}(-local)?$')][string]$InstallerSource,
     [Parameter(Mandatory)][string]$Output,
-    [switch]$Preview4Recovery
+    [switch]$Preview4Recovery,
+    [string]$Preview6Installer
 )
 # Developer build tool only. The generated setup EXE never invokes PowerShell.
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $source=Join-Path (Split-Path $PSScriptRoot -Parent) 'package/native'
+if($Preview4Recovery -and $Preview6Installer){throw 'Choose only one recovery edition.'}
 $compiler=Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if(!(Test-Path -LiteralPath $compiler -PathType Leaf)){throw 'The Windows x64 .NET Framework compiler is not available.'}
 if($Preview4Recovery -and ($InstallerSource -ne 'd5c704fd5e7e765f9b8b83ff61b6470b283c671b' -or
@@ -73,7 +75,25 @@ try{
         $sources[1]=Join-Path $oldSource 'package/native/DirectRegistry.cs'
         $define=@('/define:PREVIEW4_RECOVERY')
     }
-    & $compiler @define /nologo /target:exe /langversion:5 /platform:x64 /optimize+ /warn:4 /warnaserror+ /codepage:65001 /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll "/win32manifest:$(Join-Path $source 'Setup.manifest')" "/resource:$payload,G321.Setup.Payload.zip" "/out:$stageExe" @sources
+    $legacyResources=@()
+    if($Preview6Installer){
+        $oldExe=(Resolve-Path -LiteralPath $Preview6Installer).ProviderPath
+        if((Get-FileHash -LiteralPath $oldExe -Algorithm SHA256).Hash -ne '723065EC517A941DB3F3E3BF28F6D15E7E593CA64883495416D6AD93B5F54024'){
+            throw 'Use the exact published v0.1.0-preview.6 installer for its recovery record.'
+        }
+        # Read a verified release's embedded payload without invoking its entry point.
+        $oldAssembly=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes($oldExe))
+        $oldPayload=$oldAssembly.GetManifestResourceStream('G321.Setup.Payload.zip')
+        if(!$oldPayload){throw 'The preview.6 payload is missing.'}
+        $oldZip=Join-Path $stage 'preview6-recovery.zip'
+        try{
+            $out=[IO.File]::Open($oldZip,'CreateNew','Write','None')
+            try{$oldPayload.CopyTo($out)}finally{$out.Dispose()}
+        }finally{$oldPayload.Dispose()}
+        $legacyResources=@("/resource:$oldZip,G321.Setup.Preview6Payload.zip")
+    }
+
+    & $compiler @define @legacyResources /nologo /target:exe /langversion:5 /platform:x64 /optimize+ /warn:4 /warnaserror+ /codepage:65001 /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll "/win32manifest:$(Join-Path $source 'Setup.manifest')" "/resource:$payload,G321.Setup.Payload.zip" "/out:$stageExe" @sources
     if($LASTEXITCODE -ne 0){throw 'Installer compilation failed.'}
     & $stageExe --verify
     if($LASTEXITCODE -ne 0){throw 'Built installer verification failed.'}
