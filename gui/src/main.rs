@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 // Win32 delivers all dialog/control calls on the owning UI thread.
 #![allow(unsafe_op_in_unsafe_fn)]
+mod app_icon;
 mod device_notice;
 mod endpoint;
 mod graph;
@@ -349,6 +350,7 @@ fn watchdog_expires_once_and_does_not_lose_a_queued_refresh() {
 }
 
 struct Editor {
+    icons: app_icon::WindowIcons,
     // lib.current and lib.named only change in explicit save operations.
     lib: Library,
     working: Settings,
@@ -1576,6 +1578,7 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: usize, l: isize) -> isize
     }
     match msg {
         WM_INITDIALOG => {
+            editor.icons.attach(h);
             entries(h, 213, LABELS.iter().map(|s| s.to_string()), 0);
             graph::init(h);
             let selected = editor.active_key();
@@ -1705,6 +1708,7 @@ fn main() {
             };
             let plan = lib.current.plan(48000).map_err(|e| e.to_string())?;
             let editor = RefCell::new(Editor {
+                icons: app_icon::WindowIcons::load(),
                 working: lib.current.clone(),
                 baseline: lib.current.clone(),
                 source: Editor::initial_source(&lib),

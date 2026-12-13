@@ -34,7 +34,7 @@ Windows 10 22H2 또는 Windows 11 24H2·25H2(x64)와 G321 LIGHTSPEED USB 수신�
 
 ## 배터리 확인하기
 
-창 위쪽과 작업 표시줄 알림 영역에 잔량이 표시됩니다. `×`는 수신기가 연결되지 않았다는 뜻이고, `?`는 잔량을 확인할 수 없다는 뜻입니다. 창을 최소화해도 앱은 계속 실행됩니다. 알림 영역의 아이콘을 누르면 창이 다시 열립니다.
+앱 창과 설치 바로 가기에는 Windows 기본 오디오 아이콘을 사용합니다. 배터리 잔량은 창 위쪽과 작업 표시줄 알림 영역에 따로 표시됩니다. `×`는 수신기가 연결되지 않았다는 뜻이고, `?`는 잔량을 확인할 수 없다는 뜻입니다. 창을 최소화해도 앱은 계속 실행됩니다. 알림 영역의 아이콘을 누르면 창이 다시 열립니다.
 
 명령줄에서 잔량만 확인하려면 `g321-control.exe`가 있는 폴더에서 `.\g321-control.exe battery`를 실행하세요.
 
@@ -80,3 +80,5 @@ python tools/Build-G321Direct.py --binaries target/direct/x86_64-pc-windows-msvc
 | [ferloom/Wireless-Device-Battery-Monitor](https://github.com/ferloom/Wireless-Device-Battery-Monitor/blob/9bca3e2654595ed29108fcdffdee7c106a458d87/src/drivers/logitech_g321.rs) | 배터리 조회에 사용하는 G321 HID 인터페이스 확인 |
 | [MilcioSSQ/eq](https://github.com/MilcioSSQ/eq/blob/5e294b506ea13be1489310fcd67f397739d38eb0/index.html#L354-L404) | Bass Boost, Talking, Gaming의 프리셋 값과 [변환 기준 및 라이선스](preset/SOURCES.md) |
 | [Spotify EQ 안내](https://support.spotify.com/kr-en/article/equalizer/) | 필터 종류보다 주파수별 조절을 먼저 보여 주는 화면 구성 |
+| [ASIO4ALL 사용 설명서](https://asio4all.org/help/instruction-manual/) | 기본 화면과 고급 설정을 나누는 방식 |
+| [Focusrite 오디오 설정 안내](https://support.focusrite.com/hc/en-gb/articles/208814065-How-to-change-the-sample-rate-and-buffer-size-on-Windows) | 관련 조작을 같은 영역에 정돈하는 제어판 구성 |

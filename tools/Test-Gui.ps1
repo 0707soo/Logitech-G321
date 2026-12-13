@@ -109,6 +109,25 @@ function Choose-Preset([string]$name){
     throw "Preset not found: $name ($n rows)"
 }
 
+function Test-ButtonGrid {
+    # Compare the native rectangles, not one hard-coded DPI or theme.
+    $boxes=@{}
+    foreach($id in 202,225,228,220,219,226,227,221,233,234,210,211,208){
+        $r=[G321Dialog+Rect]::new()
+        Assert ([G321Dialog]::IsWindowVisible((Control $id)) -and [G321Dialog]::GetWindowRect((Control $id),[ref]$r)) "Button $id missing in advanced view"
+        $boxes[$id]=$r
+        if($id -eq 202){$w=$r.right-$r.left; $height=$r.bottom-$r.top}
+        Assert ([Math]::Abs($r.right-$r.left-$w) -le 1 -and [Math]::Abs($r.bottom-$r.top-$height) -le 1) "Inconsistent action size: $id"
+    }
+    foreach($pair in @(@(202,225),@(228,220),@(219,226),@(227,221),@(233,234),@(210,211))){
+        $a=$boxes[$pair[0]]
+        $b=$boxes[$pair[1]]
+        Assert ($a.top -eq $b.top -and $a.right -lt $b.left) "Misaligned action row: $pair"
+    }
+    foreach($id in 234,211,208){Assert ($boxes[$id].right -eq $boxes[225].right) "Right edge: $id"}
+    foreach($id in 226,221){Assert ($boxes[$id].right -eq $boxes[220].right) "Preset edge: $id"}
+    "PASS: 13 uniform action buttons on aligned rows ($w x $height)"
+}
 function Read-Graph([string]$name){
     # An owner-drawn control can be mid-paint when a cross-process click returns.
     # Do not compare an incomplete trace or treat it as a flattened response.
@@ -219,6 +238,11 @@ try{
     Assert ([G321Dialog]::IsWindowVisible((Control 229)) -and [G321Dialog]::IsWindowEnabled((Control 229))) 'Preset name field is inaccessible in the main window'
     Assert ((Label 219) -eq '프리셋 저장' -and [G321Dialog]::IsWindowEnabled((Control 219))) 'Named preset action is not clear or available'
     Assert ([G321Dialog]::IsWindowVisible((Control 226)) -and [G321Dialog]::IsWindowVisible((Control 227))) 'Preset import/export is hidden'
+    # WM_GETICON: both title-bar (ICON_SMALL) and task-switcher (ICON_BIG).
+    foreach($size in 0,1){
+        Assert ([G321Dialog]::SendMessage($h,0x007F,[intptr]$size,[intptr]0) -ne [intptr]0) "Missing window icon: $size"
+    }
+    'PASS: small and large window icons'
     [void](Capture-Graph 'workspace-default')
     Assert ((Count-Bands) -eq 0 -and (Label 231) -like '*Default*') 'First run not neutral'
     foreach($removed in @(218,222,223)){
@@ -265,6 +289,7 @@ try{
     Assert ((Db-Stamp) -eq 'absent') 'Slider unexpectedly saved a preset'
     Click 234
     Assert ([G321Dialog]::IsWindowVisible((Control 213)) -and ![G321Dialog]::IsWindowVisible((Control 241))) 'Advanced view failed'
+    Test-ButtonGrid
     Assert ((Label 214) -eq '2400' -and (Label 215) -eq '1.5') 'Advanced view lost the chosen band'
     Click 234
     Click 233

@@ -204,39 +204,87 @@ internal static partial class Setup
                 return new IOException("같은 이름의 파일이 있거나 바로 가기가 변경되어 그대로 두었습니다.");
             }
 
+            private static string Prefix(string path, string target, bool audio)
+            {
+                return (audio ? "G321-Control-Link-2:" : "G321-Control-Link-1:")
+                    + PayloadHash(Encoding.Unicode.GetBytes(path + "\0" + target)) + ":";
+            }
+
             internal static void Sync(string root, string folder, SafeFileHandle destination, bool desktop, bool install)
             {
                 string target = Path.Combine(root, "App", Gui);
                 string link = Path.Combine(folder, Name);
                 string receipt = Path.Combine(root, desktop ? "Shortcut-Desktop.v1" : "Shortcut-Start.v1");
-                string prefix = "G321-Control-Link-1:" + PayloadHash(Encoding.Unicode.GetBytes(link + "\0" + target)) + ":";
+                string legacy = Prefix(link, target, false);
+                string audio = Prefix(link, target, true);
                 string proofOnDisk = null;
+                string prefix = legacy;
                 if (Exists(receipt))
                 {
                     proofOnDisk = Encoding.ASCII.GetString(ReadBounded(receipt, 256, true));
+                    if (proofOnDisk.StartsWith(audio, StringComparison.Ordinal)) prefix = audio;
                     if (!proofOnDisk.StartsWith(prefix, StringComparison.Ordinal)
                         || !System.Text.RegularExpressions.Regex.IsMatch(proofOnDisk.Substring(prefix.Length),
                             @"\A[0-9a-f]{24}:[0-9a-f]{64}\z")) throw Conflict();
                 }
-                if (Exists(link))
+                bool upgrade = Exists(link);
+                if (upgrade)
                 {
                     if (proofOnDisk == null) throw Conflict();
                     Identify(link, prefix, proofOnDisk, !install);
-                    if (install) return; // stable installed GUI path across versions
+                    if (install && prefix == audio) return;
                 }
-                if (proofOnDisk != null) File.Delete(receipt);
-                if (!install) return;
+                if (!install)
+                {
+                    if (proofOnDisk != null) File.Delete(receipt);
+                    return;
+                }
 
+                int index;
+                string icon = AudioIcon(out index);
+                if (upgrade && icon == null) return;
+                string next = icon == null ? legacy : audio;
                 string stage = Path.Combine(root, "Shortcut-" + Guid.NewGuid().ToString("N") + ".tmp");
-                WriteNew(stage, Render(target), false, false);
+                WriteNew(stage, Render(target, icon, index), false, false);
                 try
                 {
-                    string proof = Identify(stage, prefix, null, false);
+                    string proof = Identify(stage, next, null, false);
+                    // Upgrade a preview.11 link only after staging the new one.
+                    // Recheck ownership on the delete handle. Publish never replaces
+                    // a file that appears in the meantime.
+                    if (upgrade) Identify(link, legacy, proofOnDisk, true);
+                    if (proofOnDisk != null) File.Delete(receipt);
                     WriteNew(receipt, Encoding.ASCII.GetBytes(proof), true, false);
                     Publish(stage, destination);
-                    Identify(link, prefix, proof, false);
+                    Identify(link, next, proof, false);
                 }
                 finally { if (Exists(stage)) File.Delete(stage); }
+            }
+
+            [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+            private static extern uint ExtractIconEx(string file, int index, out IntPtr large, out IntPtr small, uint count);
+            [DllImport("user32.dll")]
+            private static extern bool DestroyIcon(IntPtr icon);
+
+            // Same local Windows Sound icon and headphones fallback as the
+            // dialog. The shortcut references the OS resource, never a copy.
+            private static string AudioIcon(out int index)
+            {
+                foreach (int id in new[] { 0, -3011 })
+                {
+                    string file = Path.Combine(Environment.SystemDirectory, id == 0 ? "mmsys.cpl" : "mmres.dll");
+                    IntPtr large, small;
+                    ExtractIconEx(file, id, out large, out small, 1);
+                    if (large != IntPtr.Zero) DestroyIcon(large);
+                    if (small != IntPtr.Zero) DestroyIcon(small);
+                    if (large != IntPtr.Zero && small != IntPtr.Zero)
+                    {
+                        index = id;
+                        return file;
+                    }
+                }
+                index = 0;
+                return null;
             }
 
             [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -249,7 +297,9 @@ internal static partial class Setup
                 void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string path);
                 void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder args, int max);
                 void SetArguments(); void GetHotkey(); void SetHotkey(); void GetShowCmd(); void SetShowCmd();
-                void GetIconLocation(); void SetIconLocation(); void SetRelativePath(); void Resolve();
+                void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder file, int max, out int index);
+                void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string file, int index);
+                void SetRelativePath(); void Resolve();
                 void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
             }
 
@@ -269,7 +319,7 @@ internal static partial class Setup
                 return (IShellLinkW)Activator.CreateInstance(Type.GetTypeFromCLSID(clsid, true));
             }
 
-            private static byte[] Render(string target)
+            private static byte[] Render(string target, string icon, int index)
             {
                 IShellLinkW link = NewLink();
                 IStream stream = null;
@@ -278,6 +328,7 @@ internal static partial class Setup
                     link.SetPath(target);
                     link.SetWorkingDirectory(Path.GetDirectoryName(target));
                     link.SetDescription("G321 Control");
+                    if (icon != null) link.SetIconLocation(icon, index);
                     CreateStreamOnHGlobal(IntPtr.Zero, true, out stream);
                     ((IPersistStream)link).Save(stream, true);
                     System.Runtime.InteropServices.ComTypes.STATSTG stat;
@@ -311,6 +362,13 @@ internal static partial class Setup
                     check.GetPath(actual, actual.Capacity, IntPtr.Zero, 0);
                     check.GetWorkingDirectory(directory, directory.Capacity);
                     check.GetArguments(args, args.Capacity);
+                    int actualIndex, expectedIndex;
+                    string expected = AudioIcon(out expectedIndex);
+                    var actualIcon = new StringBuilder(512);
+                    check.GetIconLocation(actualIcon, actualIcon.Capacity, out actualIndex);
+                    if (expected != null && (actualIndex != expectedIndex
+                        || !String.Equals(actualIcon.ToString(), expected, StringComparison.OrdinalIgnoreCase)))
+                        throw new InvalidOperationException("Windows Sound icon fixture failed.");
                     if (!String.Equals(actual.ToString(), target, StringComparison.OrdinalIgnoreCase)
                         || !String.Equals(directory.ToString(), Path.GetDirectoryName(target), StringComparison.OrdinalIgnoreCase)
                         || args.Length != 0) throw new InvalidOperationException("Shortcut target fixture failed.");
@@ -335,6 +393,19 @@ internal static partial class Setup
                         string path = Path.Combine(folder, Name);
                         string note = Path.Combine(root, desktop ? "Shortcut-Desktop.v1" : "Shortcut-Start.v1");
                         Pin(folder, true, delegate(SafeFileHandle destination) {
+                            // A preview.11 receipt authorizes migration only if
+                            // the original file ID and all bytes still match.
+                            string prefix = Prefix(path, target, false);
+                            WriteNew(path, Render(target, null, 0), false, false);
+                            string proof = Identify(path, prefix, null, false);
+                            WriteNew(note, Encoding.ASCII.GetBytes(proof), true, false);
+                            File.AppendAllText(path, "edited");
+                            Refuse(delegate { Sync(root, folder, destination, desktop, true); });
+                            File.Delete(path);
+                            File.Delete(note);
+                            WriteNew(path, Render(target, null, 0), false, false);
+                            proof = Identify(path, prefix, null, false);
+                            WriteNew(note, Encoding.ASCII.GetBytes(proof), true, false);
                             Sync(root, folder, destination, desktop, true);
                             CheckFixture(path, target);
                             byte[] original = File.ReadAllBytes(path);
@@ -363,7 +434,7 @@ internal static partial class Setup
                             CheckContent(path, valid, false);
                         });
                     }
-                    Console.WriteLine("PASS: isolated Start and desktop ShellLink creation, target, repair, removal and collisions.");
+                    Console.WriteLine("PASS: isolated Start and desktop ShellLink creation, icon migration, target, repair, removal and collisions.");
                 }
                 finally { Directory.Delete(root, true); }
             }
