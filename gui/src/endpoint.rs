@@ -835,7 +835,11 @@ mod tests {
         };
         let mut expected = snapshot(None);
         expected.id = format!("{{0.0.0.00000000}}.{guid}");
-        let json = serde_json::to_string(&Settings::default()).unwrap();
+        let mut settings = Settings::default();
+        settings
+            .bands
+            .resize(g321_peq::MAX_FILTERS, settings.bands[0]);
+        let json = serde_json::to_string(&settings).unwrap();
         put(OWNER, REG_SZ, &crate::wide(guid));
         assert_eq!(key.current(guid).unwrap_err(), UPDATE_REQUIRED);
         assert!(key.store(&expected, &json, false, || Ok(())).is_err());
@@ -859,7 +863,10 @@ mod tests {
         assert!(key.store(&expected, &json, true, || Ok(())).is_err());
         put(DIRECT_SETTINGS, REG_EXPAND_SZ, &crate::wide(&json));
         assert!(key.current(guid).is_err());
-        for invalid in [&[65u16][..], &[65, 0, 66, 0], &[0xd800, 0]] {
+        // RegSetValueExW can include a trailing NUL just beyond cbData.
+        // Keep a nonzero sentinel after the intentionally unterminated value.
+        let unterminated = [65u16, 66];
+        for invalid in [&unterminated[..1], &[65, 0, 66, 0], &[0xd800, 0]] {
             put(DIRECT_SETTINGS, REG_SZ, invalid);
             assert!(key.current(guid).is_err());
         }

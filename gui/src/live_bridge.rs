@@ -47,7 +47,7 @@ const FAILED: &str = "실시간 적용 연결을 확인할 수 없습니다. 장
 const ENDED: &str = "실시간 적용이 종료되었습니다. 자동으로 다시 적용하지 않습니다.";
 const CHANGED: &str = "G321 장치 또는 출력 설정이 변경되었습니다. 새로 고친 후 다시 시도하세요.";
 const NOT_SAVED: &str = "G321 출력 저장을 확인하지 못했습니다. 출력 상태를 확인하세요.";
-const FRAME: usize = 320;
+const FRAME: usize = 19 + BAND * MAX_FILTERS;
 const TIMEOUT: Duration = Duration::from_secs(8);
 
 fn ensure(ok: bool) -> Checked<()> {
@@ -680,7 +680,7 @@ mod tests {
         ]) {
             filter.kind = kind;
         }
-        eq.bands.extend_from_within(..);
+        eq.bands.resize(MAX_FILTERS, eq.bands[0]);
         eq.bypass = true;
         let seq = 21u64;
         for preamp in [Preamp::Manual(-1.25), Preamp::Auto] {

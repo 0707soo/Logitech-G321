@@ -207,7 +207,10 @@ fn reject_invalid_configuration_and_skip_disabled_bands() {
         assert_eq!(p.response_db(250., false).unwrap(), 0.);
         assert!(p.response_db(8001., false).is_err());
     }
-    assert!(Plan::new(48000, &[base; 11], UNITY).is_err());
+    let bands = [filter(Kind::Peak, 1000., -0.5, 1.); g321_peq::MAX_FILTERS];
+    let full = Plan::new(48000, &bands, UNITY).unwrap();
+    close(full.response_db(1000., false).unwrap(), -16., 1e-6);
+    assert!(Plan::new(48000, &[base; g321_peq::MAX_FILTERS + 1], UNITY).is_err());
     assert!(Plan::new(0, &[], UNITY).is_err());
     assert!(Plan::new(48000, &[], Preamp::Manual(f64::NAN)).is_err());
     assert!(Processor::new(Plan::new(48000, &[], UNITY).unwrap(), 0).is_err());

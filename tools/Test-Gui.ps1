@@ -1,7 +1,7 @@
 ﻿# Exercise the built Win32 dialog using an isolated per-run settings directory.
 param(
     [switch]$MeasureIdle,
-    [ValidateSet('AnyUnbound','Disconnected','ConnectedUnregistered')][string]$DeviceState='AnyUnbound',
+    [ValidateSet('EditorOnly','AnyUnbound','Disconnected','ConnectedUnregistered')][string]$DeviceState='AnyUnbound',
     [string]$Executable
 )
 $ErrorActionPreference='Stop'
@@ -229,6 +229,7 @@ try{
     $disconnected=$status -match '장치 없음|연결 안 됨|미연결'
     $unregistered=$status -match '미등록|등록 안 됨'
     switch($DeviceState){
+        EditorOnly { Assert ($status -notlike '*조회 중*') 'Device query timed out' }
         Disconnected {Assert $disconnected "Expected disconnected G321, got $status"}
         ConnectedUnregistered {Assert $unregistered "Expected unregistered G321, got $status"}
         default {Assert ($disconnected -or $unregistered) "Expected disconnected or unregistered G321, got $status"}
@@ -381,14 +382,21 @@ try{
     Assert ((Count-Bands) -eq 0) 'Reset failed'
     Choose-Preset 'GUI 시험'
     Assert ((Count-Bands) -eq 5 -and (Label 214) -eq '330') 'Preset load failed'
-    1..5 | ForEach-Object { Click 210 }
-    Assert ((Count-Bands) -eq 10 -and ![G321Dialog]::IsWindowEnabled((Control 210))) '10 band limit failed'
+    1..27 | ForEach-Object { Click 210 }
+    Assert ((Count-Bands) -eq 32 -and ![G321Dialog]::IsWindowEnabled((Control 210))) '32 band limit failed'
+    Click 234
+    1..3 | ForEach-Object { if ([G321Dialog]::IsWindowEnabled((Control 236))) { Click 236 } }
+    1..3 | ForEach-Object { Click 237 }
+    Assert ((Label 235) -like '*31–32*' -and ![G321Dialog]::IsWindowVisible((Control 243))) 'Last slider page failed'
+    Slide 242 19
+    Assert ((Label 262) -eq '+2.5 dB') 'Last slider edit failed'
+    Click 234
     Click 211
-    Assert ((Count-Bands) -eq 9 -and (Db-Stamp) -eq $saved) 'Filter edits must stay in memory'
+    Assert ((Count-Bands) -eq 31 -and (Db-Stamp) -eq $saved) 'Filter edits must stay in memory'
     Click 208
     Close-App
     Launch
-    Assert ((Count-Bands) -eq 9) 'Restart state lost'
+    Assert ((Count-Bands) -eq 31) 'Restart state lost'
     $db=Get-Content -Raw -Encoding UTF8 -LiteralPath $dbPath | ConvertFrom-Json
     Assert ($db[0].bypass -and $db[1].'GUI 시험'.bands.Count -eq 5) 'PC save changed named preset'
     Choose-Preset 'GUI 시험'

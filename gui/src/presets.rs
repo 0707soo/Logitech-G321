@@ -608,7 +608,10 @@ mod tests {
         let s = import("Preamp: -5 dB\nFilter 1: ON PK Fc 250 Hz Gain -3 dB Q 0.9").unwrap();
         assert_eq!(s.bands[0].hz, 250.);
         assert!(import("GraphicEQ: 20 0").is_err());
-        assert!(import(&"Filter 1: ON PK Fc 250 Hz Gain -3 dB Q 0.9\n".repeat(11)).is_err());
+        assert!(
+            import(&"Filter 1: ON PK Fc 250 Hz Gain -3 dB Q 0.9\n".repeat(MAX_FILTERS + 1))
+                .is_err()
+        );
     }
 
     #[test]
@@ -701,7 +704,15 @@ mod tests {
         fs::write(&file, full + " ").unwrap();
         assert!(load_autoeq(&file).unwrap_err().contains("64 KiB"));
         let input = filter.repeat(MAX_FILTERS + 1) + "invalid\n";
-        assert!(import(&input).unwrap_err().starts_with("11행"));
+        assert_eq!(
+            import(&filter.repeat(MAX_FILTERS)).unwrap().bands.len(),
+            MAX_FILTERS
+        );
+        assert!(
+            import(&input)
+                .unwrap_err()
+                .starts_with(&format!("{}행", MAX_FILTERS + 1))
+        );
     }
 
     #[test]

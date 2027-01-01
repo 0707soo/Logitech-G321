@@ -1,5 +1,5 @@
 use super::{enable, send, text};
-use g321_peq::{Filter, Kind, MAX_FILTERS, Plan};
+use g321_peq::{Filter, Kind, Plan};
 use g321_settings::Settings;
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
@@ -83,12 +83,32 @@ fn level(f: &Filter) -> String {
     }
 }
 
+pub const PAGE_SIZE: usize = 10;
+
+pub fn page_start(s: &Settings, selected: usize) -> usize {
+    let pos = display_bands(s)
+        .iter()
+        .position(|(i, _)| *i == selected)
+        .unwrap_or(0);
+    pos / PAGE_SIZE * PAGE_SIZE
+}
+
+pub fn page_selection(s: &Settings, selected: usize, forward: bool) -> Option<usize> {
+    let start = page_start(s, selected);
+    let target = if forward {
+        start + PAGE_SIZE
+    } else {
+        start.checked_sub(PAGE_SIZE)?
+    };
+    display_bands(s).get(target).map(|b| b.0)
+}
+
 pub const FIRST_SLIDER: i32 = 241;
 
 /// # Safety
 /// Call on the GUI thread after the dialog and native trackbars exist.
 pub unsafe fn init(h: HWND) {
-    for id in FIRST_SLIDER..FIRST_SLIDER + MAX_FILTERS as i32 {
+    for id in FIRST_SLIDER..FIRST_SLIDER + PAGE_SIZE as i32 {
         send(h, id, TBM_SETRANGEMAX, 0, 48);
         send(h, id, TBM_SETTICFREQ, 12, 0);
         send(h, id, TBM_SETPAGESIZE, 0, 4);
@@ -117,7 +137,7 @@ unsafe fn place(h: HWND, id: i32, center: i32, y: i32, width: i32, height: i32) 
 
 /// # Safety
 /// The caller owns the live dialog and all of its controls on this thread.
-pub unsafe fn layout(h: HWND, s: &Settings, advanced: bool) {
+pub unsafe fn layout(h: HWND, s: &Settings, advanced: bool, selected: usize) {
     for id in [
         205, 206, 209, 210, 211, 212, 213, 214, 215, 216, 271, 272, 273, 274, 275, 276,
     ] {
@@ -137,14 +157,43 @@ pub unsafe fn layout(h: HWND, s: &Settings, advanced: bool) {
     );
     let bands = display_bands(s);
     let mut hint = "주파수별 음량  |  위아래로 드래그하거나 방향키로 조절";
-    if advanced {
-        hint = "필터별 세부 설정  |  주파수와 게인을 직접 입력하세요.";
-    } else if bands.iter().any(|(_, f)| !adjustable(f)) {
-        hint = "잠긴 대역은 고급 설정에서 필터 종류와 사용 여부를 확인하세요.";
+    if bands.iter().any(|(_, f)| !adjustable(f)) {
+        hint = "잠긴 대역은 고급 설정에서 확인하세요.";
     }
-    text(h, 235, hint);
+    let start = page_start(s, selected);
+    let end = (start + PAGE_SIZE).min(bands.len());
+    let paged = !advanced && bands.len() > PAGE_SIZE;
+    for (id, available) in [(236, start > 0), (237, end < bands.len())] {
+        ShowWindow(GetDlgItem(h, id), if paged { SW_SHOWNA } else { SW_HIDE });
+        enable(h, id, paged && available);
+    }
+    if paged {
+        text(
+            h,
+            235,
+            &format!(
+                "주파수순  {}–{} / {}개  |  위아래로 조절",
+                start + 1,
+                end,
+                bands.len()
+            ),
+        );
+    } else if advanced {
+        text(
+            h,
+            235,
+            &format!(
+                "필터  {} / {}개  |  주파수와 게인을 직접 입력하세요.",
+                s.bands.len(),
+                g321_peq::MAX_FILTERS
+            ),
+        );
+    } else {
+        text(h, 235, hint);
+    }
+    let bands = &bands[start..end];
     let count = bands.len() as i32;
-    for slot in 0..MAX_FILTERS {
+    for slot in 0..PAGE_SIZE {
         let id = FIRST_SLIDER + slot as i32;
         if advanced || slot >= bands.len() {
             for control in [id, id + 10, id + 20] {
@@ -259,6 +308,26 @@ pub unsafe fn draw(item: &DRAWITEMSTRUCT, plan: &Plan, bypass: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pages_follow_frequency_order_and_keep_original_indices() {
+        let mut s = Settings::default();
+        s.bands = (1..=32).rev().map(|i| flat_band(i as f64 * 100.)).collect();
+        let mut selected = 31;
+        assert_eq!(page_selection(&s, selected, false), None);
+        for expected in [21, 11, 1] {
+            selected = page_selection(&s, selected, true).unwrap();
+            assert_eq!(selected, expected);
+        }
+        assert_eq!(page_selection(&s, selected, true), None);
+        assert_eq!(page_selection(&s, selected, false), Some(11));
+        let last = page_start(&s, selected) + 1;
+        assert_eq!(adjust(&mut s, last, 20), Some(0));
+        assert_eq!(s.bands[0].gain_db, 2.);
+        assert!(s.bands[1..].iter().all(|f| f.gain_db == 0.));
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(Settings::decode(&json).unwrap().bands.len(), 32);
+    }
 
     #[test]
     fn flat_bands_materialize_only_on_a_real_move() {

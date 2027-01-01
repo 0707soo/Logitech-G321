@@ -29,7 +29,9 @@ BEGIN
     PUSHBUTTON "원래대로", 233, 398, 80, 69, 17
     AUTORADIOBUTTON "EQ 켬", 230, 180, 81, 62, 15, 0x00030000
     AUTORADIOBUTTON "원음 (EQ 끔)", 207, 249, 81, 91, 15
-    LTEXT "주파수별 음량  |  위아래로 드래그하거나 방향키로 조절", 235, 180, 101, 359, 12, 0x00004080
+    LTEXT "주파수별 음량  |  위아래로 드래그하거나 방향키로 조절", 235, 180, 101, 245, 12, 0x00004080
+    PUSHBUTTON "이전", 236, 433, 97, 51, 17
+    PUSHBUTTON "다음", 237, 488, 97, 51, 17
     PUSHBUTTON "고급 설정", 234, 470, 80, 69, 17, 0x00030000
 
     // Match graph::layout's initial ten-column grid. Runtime adjusts for fewer bands.

@@ -496,7 +496,7 @@ impl Editor {
             send(h, 213, CB_SETCURSEL, usize::MAX, 0);
             check(h, 212, false);
         }
-        graph::layout(h, s, self.advanced);
+        graph::layout(h, s, self.advanced, self.selected);
         self.summary(h);
         InvalidateRect(GetDlgItem(h, 204), null(), 0);
     }
@@ -506,7 +506,11 @@ impl Editor {
         }
         let pos = send(h, graph::FIRST_SLIDER + slot as i32, TBM_GETPOS, 0, 0);
         let mut next = self.working.clone();
-        let Some(index) = graph::adjust(&mut next, slot, pos) else {
+        let Some(index) = graph::adjust(
+            &mut next,
+            graph::page_start(&self.working, self.selected) + slot,
+            pos,
+        ) else {
             return Ok(());
         };
         let new_bands = self.working.bands.is_empty();
@@ -1309,7 +1313,7 @@ impl Editor {
                 let mut s = self.draft(h)?;
                 if id == 210 {
                     if s.bands.len() >= MAX_FILTERS {
-                        return Err("필터는 최대 10개입니다.".into());
+                        return Err(format!("필터는 최대 {MAX_FILTERS}개입니다."));
                     }
                     s.bands.push(Filter {
                         kind: Kind::Peak,
@@ -1448,6 +1452,13 @@ impl Editor {
             }
             (228, 0) => {
                 self.scan_presets(h, true)?;
+            }
+            (236 | 237, 0) if !self.advanced => {
+                if let Some(index) = graph::page_selection(&self.working, self.selected, id == 237)
+                {
+                    self.selected = index;
+                    self.render(h);
+                }
             }
             (234, 0) => {
                 if self.advanced {
@@ -1642,11 +1653,11 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: usize, l: isize) -> isize
         }
         WM_VSCROLL if l != 0 => {
             let id = GetDlgCtrlID(l as HWND);
-            if (graph::FIRST_SLIDER..graph::FIRST_SLIDER + MAX_FILTERS as i32).contains(&id)
+            if (graph::FIRST_SLIDER..graph::FIRST_SLIDER + graph::PAGE_SIZE as i32).contains(&id)
                 && GetDlgItem(h, id) == l as HWND
                 && let Err(err) = editor.slider(h, (id - graph::FIRST_SLIDER) as usize)
             {
-                graph::layout(h, &editor.working, editor.advanced);
+                graph::layout(h, &editor.working, editor.advanced, editor.selected);
                 text(h, 224, &err);
             }
             1

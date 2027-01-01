@@ -1,7 +1,7 @@
 //! Control-thread filter design and allocation-free interleaved float PCM processing.
 use std::{f64::consts::PI, fmt};
 
-pub const MAX_FILTERS: usize = 10;
+pub const MAX_FILTERS: usize = 32;
 const MAX_CHANNELS: usize = 32;
 
 #[derive(Debug, Clone, Copy)]
@@ -155,7 +155,7 @@ impl Plan {
             return Err(Error("지원 샘플레이트는 8~384 kHz입니다."));
         }
         if bands.len() > MAX_FILTERS {
-            return Err(Error("필터는 최대 10개입니다."));
+            return Err(Error("필터는 최대 32개입니다."));
         }
         let mut sections = [Section::default(); MAX_FILTERS];
         let mut section_count = 0;
